@@ -896,6 +896,22 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
     }
 }
 
+// Both gvar and fvar maps are keyed by heap addresses. Assigning image
+// slots in map iteration order makes the index tables in every shard
+// depend on the address layout, even with identical generated IR.
+template<typename Map, typename Name>
+static auto image_slot_order(const Map &entries, Name name)
+{
+    SmallVector<const typename Map::value_type *, 0> order;
+    order.reserve(entries.size());
+    for (const auto &entry : entries)
+        order.push_back(&entry);
+    llvm::sort(order, [&](const auto *a, const auto *b) {
+        return name(a->second) < name(b->second);
+    });
+    return order;
+}
+
 static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *codeinfos,
                                       const jl_cgparams_t *cgparams,
                                       int external_linkage, const jl_aot_params_t &params) JL_CANSAFEPOINT
@@ -973,7 +989,9 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     data->jl_value_to_llvm.reserve(out.global_targets.size());
     data->jl_sysimg_gvars.reserve(out.global_targets.size() + out.external_fns.size());
 
-    for (auto &[val, gv] : out.global_targets) {
+    auto gvar_name = [](GlobalVariable *gv) { return gv->getName(); };
+    for (const auto *entry : image_slot_order(out.global_targets, gvar_name)) {
+        auto &[val, gv] = *entry;
         data->jl_value_to_llvm.push_back(val);
         data->jl_sysimg_gvars.push_back(gv);
     }
@@ -996,7 +1014,13 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
                                              covctr.second.first->getName().str()});
     }
 
-    for (auto &[ci, funcs] : out.ci_funcs) {
+    auto fvar_name = [](const jl_llvm_functions_t &funcs) {
+        // Some entries (e.g. constant returns) take up no slots.
+        Function *f = funcs.invoke_api == JL_INVOKE_SPECSIG ? funcs.invoke : funcs.specptr;
+        return f ? f->getName() : StringRef();
+    };
+    for (const auto *entry : image_slot_order(out.ci_funcs, fvar_name)) {
+        auto &[ci, funcs] = *entry;
         uint32_t invoke_id, specptr_id = 0;
         if (funcs.invoke_api == JL_INVOKE_SPECSIG) {
             assert(funcs.invoke);

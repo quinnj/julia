@@ -456,3 +456,25 @@ let M = LimitedResultBackedges
     depths = Int[x for x in invlog if x isa Int32]
     @test maximum(depths) < M.ncallers
 end
+
+# A tombstoned callee can pass the same dependencies to several callers (#65055).
+# Keep the entire match list, including its order and the sign of its header.
+@testset "Merging inference edges" begin
+    mi = Base.method_instance(+, (Int, Int))
+    mi2 = Base.method_instance(+, (Float64, Float64))
+    @test mi !== mi2
+    sig = Tuple{typeof(+), Real, Real}
+    invoke = Any[sig, mi]
+    matches = Any[2, sig, mi, mi2]
+    reverse_matches = Any[2, sig, mi2, mi]
+    negative = Any[-2, sig, mi, mi2]
+    large = Any[3, sig, mi, mi2, which(+, (Float32, Float32))]
+    edges = Any[mi, invoke..., matches...]
+    more = Any[mi2, matches..., reverse_matches..., negative..., invoke..., mi,
+               negative..., large..., large...]
+    expected = Any[edges..., mi2, reverse_matches..., negative..., large...]
+    @test Compiler.append_edges!(edges, more) === edges
+    @test edges == expected
+    @test Compiler.append_edges!(edges, Core.svec(more...)) == expected
+    @test Compiler.append_edges!(edges, edges) == expected
+end

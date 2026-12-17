@@ -360,8 +360,9 @@ function share_tombstoned_cycle_edges!(frames::Vector{AbsIntState}, cycleid::Int
     end
     isempty(sharers) && return nothing
     cycle_edges = Any[]
+    seen = IdSet{Any}()
     for frameid = cycleid:length(frames)
-        append_edges!(cycle_edges, (frames[frameid]::InferenceState).edges)
+        append_edges!(cycle_edges, (frames[frameid]::InferenceState).edges, seen)
     end
     for sharer in sharers
         # `opt.inlining.edges` is this same vector, so this also reaches optimized members
@@ -825,14 +826,23 @@ function store_backedges(caller::CodeInstance, edges::SimpleVector)
     isa(get_ci_mi(caller).def, Method) || return # don't add backedges to toplevel method instance
 
     backedges = ForwardToBackedgeIterator(edges)
+    # On short edge lists a linear scan avoids allocating a set.
+    seen = length(edges) > 32 ? IdSet{Any}() : nothing
     for (i, (invokesig, item)) in enumerate(backedges)
-        # check for any duplicate edges we've already registered
         duplicate_found = false
-        for (i′, (invokesig′, item′)) in enumerate(backedges)
-            i == i′ && break
-            if item′ === item && invokesig′ == invokesig
-                duplicate_found = true
-                break
+        if seen !== nothing && invokesig === nothing
+            # Most backedges have only an identity key. Avoid scanning long
+            # lists of absorbed dependencies for each such edge.
+            duplicate_found = item in seen
+            duplicate_found || push!(seen, item)
+        else
+            # Two equivalent invoke signatures need not be identical.
+            for (i′, (invokesig′, item′)) in enumerate(backedges)
+                i == i′ && break
+                if item′ === item && invokesig′ == invokesig
+                    duplicate_found = true
+                    break
+                end
             end
         end
 
@@ -870,28 +880,39 @@ function edge_record_length(edges, i::Int)
     return 2 # invokesig or atype, followed by its target or `Core.methodtable`
 end
 
-# Append the edge records of `from` that `edges` does not have yet.
-function append_edges!(edges::Vector{Any}, from)
-    singles = IdSet{Any}()
-    multis = Int[]
+# SimpleVectors compare and hash their elements by identity. A record
+# includes its header and every match, in order.
+function edge_record_key(edges, i::Int, n::Int)
+    n == 1 && return edges[i]
+    n == 2 && return Core.svec(edges[i], edges[i+1])
+    n == 3 && return Core.svec(edges[i], edges[i+1], edges[i+2])
+    n == 4 && return Core.svec(edges[i], edges[i+1], edges[i+2], edges[i+3])
+    record = Vector{Any}(undef, n)
+    for j = 1:n
+        record[j] = edges[i+j-1]
+    end
+    return Core.svec(record...)
+end
+
+function edge_index(edges)
+    seen = IdSet{Any}()
     i = 1
     while i <= length(edges)
         n = edge_record_length(edges, i)
-        n == 1 ? push!(singles, edges[i]) : push!(multis, i)
+        push!(seen, edge_record_key(edges, i, n))
         i += n
     end
+    return seen
+end
+
+# Append the edge records of `from` that `edges` does not have yet.
+function append_edges!(edges::Vector{Any}, from, seen::IdSet{Any}=edge_index(edges))
     i = 1
     while i <= length(from)
         n = edge_record_length(from, i)
-        if n == 1
-            if !(from[i] in singles)
-                push!(singles, from[i])
-                push!(edges, from[i])
-            end
-        elseif !any(multis) do j
-                    edge_record_length(edges, j) == n && all(k -> edges[j+k] === from[i+k], 0:n-1)
-                end
-            push!(multis, length(edges) + 1)
+        key = edge_record_key(from, i, n)
+        if !(key in seen)
+            push!(seen, key)
             for k = 0:n-1
                 push!(edges, from[i+k])
             end

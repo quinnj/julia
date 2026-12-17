@@ -36,11 +36,9 @@ end
 
 # Find the library directory by finding the path of libjulia-internal (or libjulia-internal-debug,
 # as the case may be) to get the private library directory
-private_libdir = if Base.isdebugbuild()
-    dirname(abspath(Libdl.dlpath("libjulia-internal-debug")))
-else
-    dirname(abspath(Libdl.dlpath("libjulia-internal")))
-end
+internal = Base.isdebugbuild() ? "libjulia-internal-debug" : "libjulia-internal"
+internal_path = abspath(Libdl.dlpath(internal))
+private_libdir = dirname(internal_path)
 
 # libjulia-internal is a shared library here, so it reports its own path
 let p = ccall(:jl_get_libjulia_internal_path, Cstring, ())
@@ -48,6 +46,18 @@ let p = ccall(:jl_get_libjulia_internal_path, Cstring, ())
     Sys.iswindows() && Libc.free(p)
 end
 @test realpath(Base.Libc.Libdl.private_shlibdir()) == realpath(private_libdir)
+
+if Sys.isapple()
+    # A preloaded dylib can be image zero. It must still report its own path.
+    script = """
+        p = ccall(:jl_get_libjulia_internal_path, Cstring, ())
+        @assert p != C_NULL
+        @assert Base.samefile(unsafe_string(p), only(ARGS))
+        """
+    cmd = `$(Base.julia_cmd()) --startup-file=no -e $script $internal_path`
+    reports_path = success(addenv(cmd, "DYLD_INSERT_LIBRARIES" => internal_path))
+    @test reports_path
+end
 
 @test !isempty(Libdl.find_library(["libccalltest"], [private_libdir]))
 @test !isempty(Libdl.find_library("libccalltest", [private_libdir]))

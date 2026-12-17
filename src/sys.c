@@ -42,6 +42,7 @@
 #endif
 
 #ifdef __APPLE__
+#include <crt_externs.h>
 #include <mach-o/dyld.h>
 #include <mach-o/nlist.h>
 #include <sys/types.h> // for jl_raise_debugger
@@ -1047,11 +1048,11 @@ static int jl_symbol_in_executable(void *symbol) JL_NOTSAFEPOINT
     // GetModuleHandleW(NULL) is the module used to create the calling process.
     return handle == GetModuleHandleW(NULL);
 #elif defined(__APPLE__)
-    // dyld guarantees that image index 0 is the main executable.
+    // DYLD_INSERT_LIBRARIES can put a library before the main executable.
     Dl_info info;
     if (!dladdr(symbol, &info) || !info.dli_fbase)
         return 0;
-    return info.dli_fbase == (const void *)_dyld_get_image_header(0);
+    return info.dli_fbase == (const void *)_NSGetMachExecuteHeader();
 #elif defined(__GLIBC__)
     // glibc: the main program's link_map has an empty `l_name`.
     Dl_info info;

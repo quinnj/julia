@@ -2103,6 +2103,17 @@ end
     @testset "--heap-target-increment=$str" for str in ["asdf","","0","1.2vb","b","GB","2.5GB̂","1.2gb2","42gigabytes","5gig","2GiB","NaNt"]
         @test errors_not_signals(`$exename --heap-target-increment=$str -e "exit(0)"`)
     end
+    if Base.USING_STOCK_GC
+        # Crossing the requested increment should trigger a first collection,
+        # even if the default collection interval or hard limit is larger.
+        code = """
+            a = [Vector{UInt8}(undef, 1024) for _ in 1:5000]
+            print(Base.gc_num().pause > 0)
+        """
+        for limit in (``, `--hard-heap-limit=512M`)
+            @test test_read_success(`$exename --startup-file=no --compile=min --heap-target-increment=4M $limit -e $code`, Bool)
+        end
+    end
     k = UInt64(1) << 10
     m = UInt64(1) << 20
     g = UInt64(1) << 30

@@ -4515,10 +4515,11 @@ void jl_gc_init(void)
     uv_mutex_init(&gc_big_sweep_lock);
     arraylist_new(&remset_weak_refs, 0);
     jl_init_shared_free_stacks();
-    jl_atomic_store_relaxed(&gc_heap_stats.heap_target, default_collect_interval);
-    if (jl_options.hard_heap_limit != 0) {
-        jl_atomic_store_relaxed(&gc_heap_stats.heap_target, jl_options.hard_heap_limit);
-    }
+    // Honor a smaller allocation interval before the first collection too.
+    uint64_t initial_target = jl_options.hard_heap_limit ? jl_options.hard_heap_limit : default_collect_interval;
+    if (jl_options.heap_target_increment && jl_options.heap_target_increment < initial_target)
+        initial_target = jl_options.heap_target_increment;
+    jl_atomic_store_relaxed(&gc_heap_stats.heap_target, initial_target);
     gc_num.interval = default_collect_interval;
     gc_num.allocd = 0;
     jl_atomic_fetch_add_relaxed(&foreign_gc_num.allocd, -(int64_t)gc_num.interval);

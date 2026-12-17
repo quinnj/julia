@@ -1,6 +1,7 @@
 # Test that various constructs support trimming
 module Trimmability
 
+using Base64: base64encode, base64decode
 using Sockets
 using Dates: Date, DateTime, @dateformat_str
 
@@ -291,6 +292,7 @@ function @main(args::Vector{String})::Cint
     lazy_library_ccall()
     println(Core.stdout, "symbols: ", repr(:sym), " ", repr(Symbol("a b")), " ", repr(:(::)))
     _test_dates()
+    println(Core.stdout, "base64: ", String(base64decode(base64encode(first(args)))))
 
     Base.donotdelete(reshape([1,2,3],:,1,1))
 

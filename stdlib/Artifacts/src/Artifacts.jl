@@ -73,7 +73,9 @@ function artifacts_dirs(args...)
 end
 
 # Return the target of one override, or `nothing` after logging an error if it is invalid.
-function parse_override_target(target, entry::String, override_file::String)
+# Values from a parsed TOML table are Any. Keep one callable method for
+# trimmed applications, including when logging prevents inlining.
+function parse_override_target(@nospecialize(target), entry::String, override_file::String)
     if target isa String && (isempty(target) || isabspath(target))
         return target
     end

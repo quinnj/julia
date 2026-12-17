@@ -2,6 +2,7 @@
 module Trimmability
 
 using Sockets
+using Artifacts: artifact_path
 using Dates: Date, DateTime, @dateformat_str
 
 include("linalg.jl")
@@ -291,6 +292,10 @@ function @main(args::Vector{String})::Cint
     lazy_library_ccall()
     println(Core.stdout, "symbols: ", repr(:sym), " ", repr(Symbol("a b")), " ", repr(:(::)))
     _test_dates()
+    # Looking up a hash must retain the override parser, even in an
+    # environment with no local Overrides.toml.
+    hash = Base.SHA1("0123456789abcdef0123456789abcdef01234567")
+    Base.donotdelete(artifact_path(hash))
 
     Base.donotdelete(reshape([1,2,3],:,1,1))
 

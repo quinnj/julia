@@ -2,7 +2,7 @@
 module Trimmability
 
 using Sockets
-using Dates: Date, DateTime, @dateformat_str
+using Dates: Date, DateTime, @dateformat_str, CompoundPeriod, periods
 
 include("linalg.jl")
 
@@ -200,6 +200,7 @@ end
 # Parsing with a `DateFormat`, whose error path prints the directive that failed:
 # that `print` must resolve statically too.
 function _test_dates()
+    @assert isempty(periods(zero(CompoundPeriod)))
     day = Date("2026-03-08")
     time = DateTime("2026-03-08 16:00:00.5", dateformat"yyyy-mm-dd HH:MM:SS.s")
     println(Core.stdout, "dates: ", day, " ", time)

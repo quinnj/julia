@@ -287,6 +287,13 @@ function @main(args::Vector{String})::Cint
     catch
     end
 
+    # Printing a caught exception's backtrace must work with codegen disabled.
+    try
+        error("backtrace")
+    catch
+        @ccall jl_print_backtrace()::Cvoid
+    end
+
     user_library_ccall() # prints as a side effect
     lazy_library_ccall()
     println(Core.stdout, "symbols: ", repr(:sym), " ", repr(Symbol("a b")), " ", repr(:(::)))

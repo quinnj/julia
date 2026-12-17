@@ -1010,6 +1010,11 @@ void jl_fprint_native_codeloc(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT
     // it means calling getFunctionInfo with noInline = 1
     jl_frame_t *frames = NULL;
     int n = jl_getFunctionInfo(&frames, ip, 0, 0);
+    // The fallback used without libjulia-codegen returns no frames.
+    if (n == 0) {
+        free(frames);
+        return;
+    }
     int i;
 
     // Like StackTraces.lookup: when DWARF gives a statement index for the outermost

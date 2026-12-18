@@ -352,6 +352,8 @@ end
         proof = Compiler.LocalInferenceProof(result.valid_worlds, Core.svec())
         local_result = Compiler.LocalInferenceResult(result, proof, UInt(2))
         cache = Compiler.InferenceCache()
+        @test Compiler.constprop_cache_lookup(
+            lattice, mi, argtypes, cache, UInt(2)) === nothing
         push!(cache, local_result)
         @test Compiler.constprop_cache_lookup(
             lattice, mi, argtypes, cache, UInt(2)) === local_result
@@ -369,6 +371,24 @@ end
             lattice, mi, argtypes, cache, UInt(2)))
         @test Compiler.constprop_cache_lookup(
             lattice, mi, argtypes, cache, UInt(3)) === nothing
+
+        # A matching tombstone defers to any later result for the same refinement.
+        push!(cache, local_result)
+        @test Compiler.constprop_cache_lookup(
+            lattice, mi, argtypes, cache, UInt(2)) === local_result
+        argtypes[2] = Compiler.Const(2)
+        @test Compiler.constprop_cache_lookup(
+            lattice, mi, argtypes, cache, UInt(2)) === nothing
+    end
+
+    @testset "constant argument matching" begin
+        lattice = Compiler.typeinf_lattice(interp)
+        @test Compiler.is_argtype_match(lattice, Const(NaN), Const(NaN), true)
+        @test !Compiler.is_argtype_match(lattice, Const(0.0), Const(-0.0), true)
+        @test Compiler.is_argtype_match(lattice, Const(nothing), Nothing, false)
+        @test !Compiler.is_argtype_match(lattice, Const(1), Int, false)
+        # The plain type lattice does not forward constants.
+        @test !Compiler.is_argtype_match(Compiler.JLTypeLattice(), Const(1), Const(1), true)
     end
 
     @testset "proof streams and paired edges" begin

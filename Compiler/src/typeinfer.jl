@@ -1470,10 +1470,12 @@ function completed_inference_result(interp::AbstractInterpreter, frame::Inferenc
     else
         cache = get_inference_cache(interp)
         indices = get_indices(cache, result.linfo)
-        for i in length(indices):-1:1
-            cached = cache.results[indices[i]]
-            if cached isa LocalInferenceResult && cached.result === result
-                return cached
+        if indices !== nothing
+            for i in length(indices):-1:1
+                cached = cache.results[indices[i]]
+                if cached isa LocalInferenceResult && cached.result === result
+                    return cached
+                end
             end
         end
         proof = LocalInferenceProof(result.valid_worlds,
@@ -1995,6 +1997,7 @@ function find_local_cached_ci(interp::AbstractInterpreter, mi::MethodInstance,
                               valid_worlds::WorldRange, source_mode::UInt8)
     cache = get_inference_cache(interp)
     indices = get_indices(cache, mi)
+    indices === nothing && return nothing
     world = get_inference_world(interp)
     for i in length(indices):-1:1
         cached = cache.results[indices[i]]

@@ -101,6 +101,11 @@ function is_argtype_match(𝕃::AbstractLattice,
                           @nospecialize(given_argtype),
                           @nospecialize(cache_argtype),
                           overridden_by_const::Bool)
+    # The native lattice forwards constants and compares two Consts by identity.
+    # A constant and a singleton type can also match, so only shortcut pairs.
+    if 𝕃 isa InferenceLattice{BaseInferenceLattice} && given_argtype isa Const && cache_argtype isa Const
+        return given_argtype === cache_argtype
+    end
     if is_forwardable_argtype(𝕃, given_argtype)
         return is_lattice_equal(𝕃, given_argtype, cache_argtype)
     else
@@ -218,6 +223,7 @@ function constprop_cache_lookup(𝕃::AbstractLattice, mi::MethodInstance,
                                 world::UInt)
     nargtypes = length(given_argtypes)
     indices = get_indices(cache, mi)
+    indices === nothing && return nothing
     found_tombstone = false
     for idx in indices
         cached = cache.results[idx]

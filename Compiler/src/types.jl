@@ -275,10 +275,11 @@ function Base.push!(cache::InferenceCache, entry::InferenceCacheEntry)
     result = entry isa LocalInferenceResult ? entry.result : entry
     mi = result.linfo
     idx = length(cache.results)
-    if haskey(cache.index, mi)
-        push!(cache.index[mi], idx)
-    else
+    indices = get_indices(cache, mi)
+    if indices === nothing
         cache.index[mi] = Int[idx]
+    else
+        push!(indices, idx)
     end
     return cache
 end
@@ -291,9 +292,9 @@ Base.iterate(cache::InferenceCache, state) = iterate(cache.results, state)
 Base.eltype(::Type{InferenceCache}) = InferenceCacheEntry
 Base.getindex(cache::InferenceCache, i::Int) = cache.results[i]
 
-# Get indices for a specific MethodInstance (returns empty vector if not found)
+# Lookups are frequent, including for methods that have no local results yet.
 function get_indices(cache::InferenceCache, mi::MethodInstance)
-    return get(cache.index, mi, Int[])
+    return get(cache.index, mi, nothing)
 end
 
 """
@@ -703,6 +704,7 @@ end
 function lookup_local_inference_result(interp::AbstractInterpreter, mi::MethodInstance)
     cache = get_inference_cache(interp)
     indices = get_indices(cache, mi)
+    indices === nothing && return nothing
     world = get_inference_world(interp)
     for i in length(indices):-1:1
         cached = cache.results[indices[i]]

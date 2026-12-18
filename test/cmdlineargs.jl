@@ -2153,6 +2153,7 @@ end
         script = """
             module ImageScript
             global hname::Symbol = :image_script_h
+            __init__() = (global hname = :image_script_h)
             function answer()
                 ccall(:image_script_collect, Cvoid, (Cint,), 0)
                 ccall(:image_script_name, Ptr{UInt8}, (Any,), :answer)
@@ -2180,8 +2181,13 @@ end
             holder[] = nothing
             GC.gc()
             finalized_before = finalized[]
+            roots = copy(Compiler._entrypoint_mis)
             code = Compiler.collect_and_infer_code(UInt[Base.get_world_counter()]; trim = true,
                                                    compile_all = false)
+            @assert any(ci -> ci isa Core.CodeInstance &&
+                        Compiler.get_ci_mi(ci).specTypes === Tuple{typeof(ImageScript.__init__)},
+                        code.codeinfos)
+            @assert Compiler._entrypoint_mis == roots
             Compiler.TrimVerifier.verify_typeinf_trim(devnull, code.codeinfos, true)
             LinkPolicy = Compiler.LinkPolicy
             link_policy = Pair{Compiler.ForeignCallID,LinkPolicy}[]

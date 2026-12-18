@@ -360,7 +360,9 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
     package_image && (trim || compile_all) &&
         throw(ArgumentError("only a system image can be trimmed or compile all methods"))
 
-    # Step 1: Precompile all __init__ methods that will be required
+    # The initializer roots belong to this image. Collecting another image
+    # should start with the entry points registered by the build script.
+    entrypoints = trim ? copy(_entrypoint_mis) : nothing
     for mod in init_order
         if Core.invoke_in_world(latestworld, isdefined, mod, :__init__)
             f = Core.invoke_in_world(latestworld, getglobal, mod, :__init__)
@@ -370,19 +372,20 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
             # alive so keep them regardless of compile option
             if setting != JL_OPTIONS_COMPILE_OFF && (trim || setting != JL_OPTIONS_COMPILE_MIN)
                 tt = Tuple{Core.Typeof(f)}
-                compile_hint(tt)
-                trim && add_entrypoint(tt)
+                if trim
+                    add_entrypoint!(entrypoints, tt, latestworld)
+                else
+                    compile_hint(tt)
+                end
             end
         end
     end
 
-    # Step 2: Collect all method definitions, filtered by worklist if provided
-    newmethods = collect_all_method_defs(worklist)
-
-    # Step 3: Collect set of method instances that seem worth compiling
+    # Only untrimmed images need to visit all method definitions.
     ext_foreign_cis = []
-    specialization_worklist = []
     if !trim
+        newmethods = collect_all_method_defs(worklist)
+        specialization_worklist = []
         if worklist === nothing
             infer_all_method_defs!(compile_all, newmethods, latestworld, specialization_worklist)
         else
@@ -428,7 +431,7 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
         ccallable_names = IdDict{Symbol,Method}()
 
         # Process entrypoint method instances
-        for mi in _entrypoint_mis
+        for mi in entrypoints
             # Add the method instance to compile list
             push!(tocompile, mi)
 
@@ -447,7 +450,7 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
         end
     end
 
-    # Step 4: Perform type inference on tocompile to create codeinfos
+    # Perform type inference on tocompile to create codeinfos
     # and the ordered CodeInstances to place in the method caches of
     # the output image.
     codeinfos, ci_order = typeinf_ext_toplevel(tocompile, worlds, trim, package_image)
@@ -739,16 +742,15 @@ end
 const _entrypoint_mis = Vector{MethodInstance}()
 
 # Add a method signature as an entrypoint for compilation.
-function add_entrypoint(types::Type)
-    world = get_world_counter()
-    # Get the method instance for this signature
-    mi = ccall(:jl_get_compile_hint_specialization, Any,
-                   (Any, Csize_t, Cint),
-                   types, world, 1)
+add_entrypoint(@nospecialize(types::Type)) =
+    add_entrypoint!(_entrypoint_mis, types, get_world_counter())
+
+function add_entrypoint!(entries::Vector{MethodInstance}, @nospecialize(types::Type), world::UInt)
+    mi = ccall(:jl_get_compile_hint_specialization, Any, (Any, Csize_t), types, world)
     if mi === nothing
         return false
     end
-    push!(_entrypoint_mis, mi::MethodInstance)
+    push!(entries, mi::MethodInstance)
     return true
 end
 

@@ -2113,6 +2113,23 @@ end
         for limit in (``, `--hard-heap-limit=512M`)
             @test test_read_success(`$exename --startup-file=no --compile=min --heap-target-increment=4M $limit -e $code`, Bool)
         end
+
+        # A large increment must not raise the normal target or the hard limit
+        # after an explicit collection. Only the last buffer stays live.
+        code = """
+            let sink = Ref(UInt8[])
+                GC.gc()
+                before = Base.gc_num().pause
+                for _ in 1:2048
+                    sink[] = Vector{UInt8}(undef, 64 * 1024)
+                    Base.donotdelete(sink)
+                end
+                print(Base.gc_num().pause > before)
+            end
+        """
+        for limit in (``, `--hard-heap-limit=64M`)
+            @test test_read_success(`$exename --startup-file=no --compile=min --heap-target-increment=1G $limit -e $code`, Bool)
+        end
     end
     k = UInt64(1) << 10
     m = UInt64(1) << 20

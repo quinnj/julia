@@ -3984,14 +3984,8 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
             target_heap = default_collect_interval;
             reason = " min heap";
         }
-        jl_atomic_store_relaxed(&gc_heap_stats.heap_target, target_heap);
     }
-    else {
-        target_heap = jl_atomic_load_relaxed(&gc_heap_stats.heap_target);
-    }
-
-    // Kill the process if we are above the hard heap limit
-    if (jl_options.hard_heap_limit != 0) {
+    else if (jl_options.hard_heap_limit != 0) {
         if (heap_size > jl_options.hard_heap_limit) {
             // Can't use `jl_errorf` here, because it will try to allocate memory
             // and we are already at the hard limit.
@@ -3999,17 +3993,21 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
                            jl_options.hard_heap_limit);
             abort();
         }
+        target_heap = jl_options.hard_heap_limit;
+        reason = " hard limit";
     }
-    // Ignore heap limit computation from MemBalancer-like heuristics
-    // if the heap target increment goes above the value specified through
-    // `--heap-target-increment`.
-    // Note that if we reach this code, we can guarantee that the heap size
-    // is less than the hard limit, so there will be some room to grow the heap
-    // until the next GC without hitting the hard limit.
-    if (jl_options.heap_target_increment != 0) {
+    else {
+        target_heap = jl_atomic_load_relaxed(&gc_heap_stats.heap_target);
+    }
+
+    // The increment can only lower the target. Compare the difference first
+    // so a large user-supplied increment cannot overflow the sum.
+    if (jl_options.heap_target_increment && target_heap > heap_size &&
+        target_heap - heap_size > jl_options.heap_target_increment) {
         target_heap = heap_size + jl_options.heap_target_increment;
-        jl_atomic_store_relaxed(&gc_heap_stats.heap_target, target_heap);
+        reason = " increment limit";
     }
+    jl_atomic_store_relaxed(&gc_heap_stats.heap_target, target_heap);
     if (sweep_full || !have_full_gc_baseline) {
         // these are the difference between the number of gc-perm bytes scanned
         // on the first collection after sweep_full, and the current scan

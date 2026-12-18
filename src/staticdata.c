@@ -21,6 +21,15 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#if defined(_OS_LINUX_)
+#include <fcntl.h>
+#include <link.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#elif defined(_OS_DARWIN_)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #endif
 
 #include "valgrind.h"
@@ -3849,6 +3858,8 @@ static void jl_image_load_metadata(void *handle, jl_image_buf_t *image)
     jl_dlsym(handle, "jl_image_coverage", (void **)&image->coverage, 0, 0);
 }
 
+static char *jl_image_map_embedded(const char *data, const jl_ji_header_t *h) JL_NOTSAFEPOINT;
+
 JL_DLLEXPORT void jl_image_unpack_uncomp(void *handle, jl_image_buf_t *image)
 {
     const char *data;
@@ -3859,6 +3870,11 @@ JL_DLLEXPORT void jl_image_unpack_uncomp(void *handle, jl_image_buf_t *image)
         image->heap = data + h->payload_start;
         image->heap_size = h->heap_size;
         image->loader = image->heap + image->heap_size;
+        int saved_errno = errno;
+        char *heap = jl_image_map_embedded(data, h);
+        errno = saved_errno;
+        if (heap)
+            image->heap = heap;
     }
     jl_image_load_metadata(handle, image);
 }
@@ -3908,6 +3924,77 @@ static char *jl_image_mmap_at(uintptr_t addr, size_t size, int fd, size_t offset
     return NULL;
 }
 #endif
+
+#if defined(_OS_LINUX_) && defined(_P64)
+typedef struct {
+    uintptr_t start;
+    size_t len;
+    off_t offset;
+} jl_image_segment_t;
+
+// Look only at the main executable. A shared object's name may no longer
+// refer to the file that was originally mapped into this process.
+static int jl_image_main_segment(struct dl_phdr_info *info, size_t size, void *ctx) JL_NOTSAFEPOINT
+{
+    jl_image_segment_t *seg = (jl_image_segment_t*)ctx;
+    for (size_t i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || ph->p_filesz < seg->len)
+            continue;
+        uintptr_t delta = seg->start - (info->dlpi_addr + ph->p_vaddr);
+        if (delta <= ph->p_filesz - seg->len) {
+            seg->offset = ph->p_offset + delta;
+            break;
+        }
+    }
+    return 1;
+}
+#endif
+
+// The native image holds a page-aligned heap. At the preferred address
+// its internal pointers are already correct and those pages can stay
+// shared. Leave the loader and header in the original mapping.
+static char *jl_image_map_embedded(const char *data, const jl_ji_header_t *h) JL_NOTSAFEPOINT
+{
+#if defined(_P64) && (defined(_OS_LINUX_) || defined(_OS_DARWIN_))
+    if (!jl_image_should_map(h) || h->heap_size > SIZE_MAX - h->payload_start)
+        return NULL;
+    size_t len = h->payload_start + h->heap_size;
+    uintptr_t addr = h->preferred_base - h->payload_start;
+    if ((addr | (uintptr_t)data) & (jl_getpagesize() - 1))
+        return NULL;
+#if defined(_OS_LINUX_)
+    jl_image_segment_t segment = { (uintptr_t)data, len, -1 };
+    dl_iterate_phdr(jl_image_main_segment, &segment);
+    if (segment.offset < 0)
+        return NULL;
+    // A directly invoked dynamic linker can itself be /proc/self/exe.
+    // Check the extent and identity before using this file for the heap.
+    int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+        return NULL;
+    char *base = NULL;
+    struct stat st;
+    jl_ji_header_t header;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= segment.offset &&
+        len <= (size_t)(st.st_size - segment.offset) &&
+        pread(fd, &header, sizeof(header), segment.offset) == sizeof(header) &&
+        !memcmp(&header, h, sizeof(header)))
+        base = jl_image_mmap_at(addr, len, fd, segment.offset, 0);
+    close(fd);
+    if (base)
+        return base + h->payload_start;
+#else
+    mach_vm_address_t target = addr;
+    vm_prot_t cur, max;
+    mach_port_t task = mach_task_self();
+    if (mach_vm_remap(task, &target, len, 0, VM_FLAGS_FIXED, task, (mach_vm_address_t)data, TRUE,
+                      &cur, &max, VM_INHERIT_COPY) == KERN_SUCCESS)
+        return (char*)target + h->payload_start;
+#endif
+#endif
+    return NULL;
+}
 
 // Read and verify the .ji header.  If map is set, mmap the heap section: at the
 // preferred base address if possible, else in the package image range if this

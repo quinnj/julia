@@ -210,6 +210,24 @@ start to be removed (512 MiB by default, 32 MiB on 32-bit systems). The file kee
 after entries are removed; `Base.Experimental.prune_objcache` removes the entries not used
 recently and writes a smaller copy of the file, for example to save between CI jobs.
 
+### [`JULIA_EXPERIMENTAL_AOT_CACHE`](@id JULIA_EXPERIMENTAL_AOT_CACHE)
+
+Set to `1` together with `JULIA_OBJCACHE_PATH` to reuse native object files when
+building standalone images with `--output-o`. Use a private, trusted local cache
+directory. Cache entries contain executable code.
+
+Julia repeats inference and serialization on each build. It assigns related
+definitions to the same shard by name and reuses an object only if the shard's
+LLVM bitcode and code generation settings match. Changing the number of shards
+or adding definitions can invalidate many entries. Builds can trade some load
+balancing for more reuse. [`JULIA_IMAGE_TIMINGS`](@ref JULIA_IMAGE_TIMINGS)
+reports lookups for each shard.
+
+The cache is off by default. Disabling [`JULIA_OBJCACHE`](@ref JULIA_OBJCACHE)
+disables it too. Package images, requests for intermediate code or assembly,
+coverage, allocation tracking, sanitizer instrumentation and `JULIA_LLVM_ARGS`
+bypass it.
+
 ### [`JULIA_VERBOSE_LINKING`](@id JULIA_VERBOSE_LINKING)
 
 If set to true, linker commands will be displayed during precompilation.

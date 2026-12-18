@@ -2216,6 +2216,62 @@ end
     end
 end
 
+# Reuse identical image text only when explicitly enabled and the target options match.
+@testset "standalone image object cache" begin
+    mktempdir() do dir
+        o_file = joinpath(dir, "img.o.a")
+        path = joinpath(dir, "cache")
+        function emit(optin = true; level = 2)
+            script = """
+                println(ccall(:jl_objcache_kv_enabled, Cint, ()) == 0 ? "disabled" : "enabled")
+                const Compiler = Base.Compiler
+                function build()
+                    Compiler.wait_for_other_tasks()
+                    GC.gc()
+                    GC.enable_finalizers(false)
+                    Compiler.wait_for_other_tasks()
+                    code = Compiler.ImageCode()
+                    native = Compiler.create_native(code; use_method_roots = false)
+                    Base.__finish_build()
+                    heap = Compiler.serialize_heap(code, native; trim = true, strip_ir = true,
+                                                   strip_metadata = true)
+                    Compiler.write_image!(heap, native; o = unsafe_string(Base.JLOptions().outputo))
+                end
+                var"#__write_compiler_output__#" = build
+                """
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -t1,0 -O$level
+                          --code-coverage=none --track-allocation=none
+                          --strip-ir --strip-metadata --output-o $o_file -e $script`,
+                         "JULIA_EXPERIMENTAL_AOT_CACHE" => (optin ? "1" : nothing),
+                         "JULIA_OBJCACHE_PATH" => path, "JULIA_OBJCACHE" => "1",
+                         "JULIA_IMAGE_THREADS" => "1", "JULIA_IMAGE_TIMINGS" => "1",
+                         "JULIA_LLVM_ARGS" => nothing)
+            ok, out, err = readchomperrors(cmd)
+            @test ok
+            @test filesize(o_file) > 0
+            rm(o_file)
+            @test out in ("enabled", "disabled")
+            return out == "enabled" ? err : nothing
+        end
+        cold = emit()
+        if cold === nothing
+            # Some filesystems and emulators cannot support the object cache.
+            @test_skip false
+        else
+            @test occursin("Look up image object", cold)
+            @test !occursin("Reuse cached image object", cold)
+            # Writes are asynchronous and pending writes can be discarded at exit.
+            @test any(_ -> occursin("Reuse cached image object", emit()), 1:3)
+            other = emit(; level = 1)
+            @test occursin("Look up image object", other)
+            @test !occursin("Reuse cached image object", other)
+            uncached = emit(false)
+            @test !occursin("Look up image object", uncached)
+            @test !occursin("Reuse cached image object", uncached)
+        end
+    end
+end
+
 # The image is written once the program returns, so exiting before that is an error
 @testset "exit before the image is written" begin
     mktempdir() do dir

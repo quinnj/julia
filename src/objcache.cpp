@@ -7,6 +7,7 @@
 #include <llvm/Support/Endian.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/SHA1.h>
+#include <llvm/Support/raw_sha1_ostream.h>
 
 #include <jl_codegen_hash.inc>
 #include "jitlayers.h"
@@ -364,25 +365,37 @@ MDBTxn ObjCache::beginTxn(unsigned Flags) JL_NOTSAFEPOINT
 
 static std::atomic<size_t> NWrite = 0, NRead = 0, NMiss = 0, NHit = 0, NEvicted = 0;
 
-static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
+static ObjCache::Hash hashModule(const llvm::Module &M, llvm::StringRef Context) JL_NOTSAFEPOINT
 {
-    llvm::raw_null_ostream OS;
-    llvm::BitcodeWriter BW{OS};
-    llvm::ModuleHash ModHash;
     llvm::SHA1 Hasher;
-
-    BW.writeModule(M, false, nullptr, true, &ModHash);
-    // These are mandatory to get a valid hash.
-    BW.writeSymtab();
-    BW.writeStrtab();
-
+    if (!Context.empty()) {
+        Hasher.update("Julia image object");
+        Hasher.update(Context);
+    }
     Hasher.update(LLVM_VERSION_STRING);
     Hasher.update(JL_CODEGEN_SRC_HASH);
     Hasher.update(jl_gc_image_abi());
     // Compiled code needs to have the same jl_tls_offset value as the running
     // process (see LowerPTLSPass).
     Hasher.update({(uint8_t *)&jl_tls_offset, sizeof jl_tls_offset});
-    Hasher.update({(uint8_t *)&ModHash[0], sizeof ModHash});
+    if (Context.empty()) {
+        llvm::raw_null_ostream OS;
+        llvm::BitcodeWriter BW{OS};
+        llvm::ModuleHash ModHash;
+        BW.writeModule(M, false, nullptr, true, &ModHash);
+        // Both tables are mandatory for a valid module hash.
+        BW.writeSymtab();
+        BW.writeStrtab();
+        Hasher.update({(uint8_t *)&ModHash[0], sizeof ModHash});
+    }
+    else {
+        // Include the whole image shard, with its symbol and string tables.
+        // Do not normalize any differences in indices or names.
+        llvm::raw_sha1_ostream OS;
+        llvm::WriteBitcodeToFile(M, OS);
+        Hasher.update(M.getModuleIdentifier());
+        Hasher.update(OS.sha1());
+    }
     return Hasher.final();
 }
 
@@ -458,8 +471,26 @@ std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Com
     if (!Initialized.load(memory_order_acquire))
         initDB();
 
-    if (!isEnabled())
-        return doCompile();
+    std::optional<Miss> miss;
+    if (auto Obj = lookup(M, {}, miss))
+        return Obj;
+    auto Obj = doCompile();
+    if (Obj && miss)
+        store(*miss, Obj->getBuffer());
+    return Obj;
+}
+
+bool ObjCache::ready() const JL_NOTSAFEPOINT
+{
+    return Initialized.load(memory_order_acquire) && isEnabled();
+}
+
+std::unique_ptr<llvm::MemoryBuffer>
+ObjCache::lookup(llvm::Module &M, llvm::StringRef Context, std::optional<Miss> &miss) JL_NOTSAFEPOINT
+{
+    miss.reset();
+    if (!ready())
+        return nullptr;
 
     size_t Weight = 0;
     if (LogFile) {
@@ -470,41 +501,27 @@ std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Com
 
     uint64_t LookupStart = jl_hrtime();
 
-    auto Hash = hashModule(M);
+    auto Hash = hashModule(M, Context);
     auto ObjKey = toObjKey(Hash);
 
     MDBTxn Txn = beginTxn(MDB_RDONLY);
     if (!Txn.Txn)
-        return doCompile();
+        return nullptr;
 
     MDB_val Data;
     MDB_val Key = mdbVal(ObjKey);
     if (int Err = mdb_get(Txn.Txn, ObjCacheDbi, &Key, &Data)) {
         if (Err != MDB_NOTFOUND) {
             checkMDB(Err);
-            return doCompile();
+            return nullptr;
         }
         Txn.abort();
 
         double LookupMs = (jl_hrtime() - LookupStart) / 1.0e6;
 
         NMiss.fetch_add(1, memory_order_relaxed);
-        uint64_t CompileStart = jl_hrtime();
-        auto Obj = doCompile();
-        double CompileMs = (jl_hrtime() - CompileStart) / 1.0e6;
-        if (!Obj)
-            return nullptr;
-
-        if (LogFile) {
-            std::unique_lock<std::mutex> Lock{LogMutex};
-            fprintf(LogFile, "lookup,%s,%.3f,miss,%.3f,%zu,%zu\n",
-                    llvm::toHex(Hash, true).c_str(), LookupMs, CompileMs,
-                    Obj->getBufferSize(), Weight);
-        }
-
-        enqueue(Hash, llvm::MemoryBuffer::getMemBufferCopy(Obj->getBuffer()));
-
-        return Obj;
+        miss = Miss{Hash, Weight, LookupMs, jl_hrtime()};
+        return nullptr;
     }
 
     enqueue(Hash, nullptr);
@@ -522,6 +539,18 @@ std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Com
     }
 
     return Buf;
+}
+
+void ObjCache::store(const Miss &miss, llvm::StringRef Obj) JL_NOTSAFEPOINT
+{
+    if (LogFile) {
+        double CompileMs = (jl_hrtime() - miss.CompileStart) / 1.0e6;
+        std::unique_lock<std::mutex> Lock{LogMutex};
+        fprintf(LogFile, "lookup,%s,%.3f,miss,%.3f,%zu,%zu\n",
+                llvm::toHex(miss.Key, true).c_str(), miss.LookupMs, CompileMs,
+                Obj.size(), miss.Weight);
+    }
+    enqueue(miss.Key, llvm::MemoryBuffer::getMemBufferCopy(Obj));
 }
 
 // Domain-separate KV entries from module-hash entries: the latter hash raw

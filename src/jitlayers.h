@@ -828,6 +828,9 @@ public:
     void addBytes(size_t bytes) JL_NOTSAFEPOINT;
     void printTimers() JL_NOTSAFEPOINT;
 
+    ObjCache *imageCache() JL_NOTSAFEPOINT {
+        return OCache.ready() ? &OCache : nullptr;
+    }
     const char *objCacheDisabledNotice() JL_CANSAFEPOINT_ENTER_LEAVE {
         return OCache.disabledNotice();
     }

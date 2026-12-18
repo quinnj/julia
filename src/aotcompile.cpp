@@ -5,6 +5,7 @@
 
 // target support
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Support/xxhash.h>
 #include "llvm/Support/CodeGen.h"
 #include <llvm/ADT/Statistic.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
@@ -1381,8 +1382,8 @@ static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partiti
     return !bad;
 }
 
-// Chop a module up as equally as possible by weight into threads partitions
-static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
+// Partition by weight for a full build, or by name for a cached build.
+static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads, bool stable) {
     //Start by stripping fvars and gvars, which helpfully removes their uses as well
     DenseMap<GlobalValue *, unsigned> fvars, gvars;
     get_fvars_gvars(M, fvars, gvars);
@@ -1437,7 +1438,7 @@ static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
         // Coverage counters are shared by commonly inlined code, so
         // partitioning them together with their users would collapse most of
         // the module into a single partition. Skip them here; they are
-        // assigned round-robin once the code partitions are settled.
+        // assigned once the code partitions are settled.
         if (isCoverageCounter(G))
             continue;
         if (auto F = dyn_cast<Function>(&G)) {
@@ -1474,14 +1475,31 @@ static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
     }
 
     SmallVector<Partition, 32> partitions(threads);
-    // always get the smallest partition first
+    // The default policy assigns each component to the lightest partition.
     auto pcomp = [](const Partition *p1, const Partition *p2) {
         return p1->weight > p2->weight;
     };
     std::priority_queue<Partition *, SmallVector<Partition *, 0>, decltype(pcomp)> pq(pcomp);
-    for (unsigned i = 0; i < threads; ++i) {
-        pq.push(&partitions[i]);
+    if (!stable) {
+        for (auto &P : partitions)
+            pq.push(&P);
     }
+    auto assign = [&](StringRef name, size_t weight) -> Partition & {
+        if (stable) {
+            // A weight change in one component should not move unrelated
+            // definitions to new shards. Only the assignment uses this hash.
+            // Cache keys still include the entire shard's bitcode.
+            uint64_t id = llvm::xxh3_64bits((const uint8_t *)name.data(), name.size());
+            auto &P = partitions[id % threads];
+            P.weight += weight;
+            return P;
+        }
+        auto &P = *pq.top();
+        pq.pop();
+        P.weight += weight;
+        pq.push(&P);
+        return P;
+    };
 
     SmallVector<unsigned, 0> idxs(partitioner.nodes.size());
     std::iota(idxs.begin(), idxs.end(), 0);
@@ -1498,18 +1516,15 @@ static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
         assert(root == i || partitioner.nodes[root].weight == 0);
         if (partitioner.nodes[root].weight) {
             auto &node = partitioner.nodes[root];
-            auto &P = *pq.top();
-            pq.pop();
             auto name = node.GV->getName();
+            auto &P = assign(name, node.weight);
             P.globals.insert({name, true});
             if (fvars.count(node.GV))
                 P.fvars[name] = fvars[node.GV];
             if (gvars.count(node.GV))
                 P.gvars[name] = gvars[node.GV];
-            P.weight += node.weight;
             node.weight = 0;
             node.size = &P - partitions.data();
-            pq.push(&P);
         }
         if (root != i) {
             auto &node = partitioner.nodes[i];
@@ -1534,11 +1549,8 @@ static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
     for (auto &G : M.globals()) {
         if (G.isDeclaration() || !isCoverageCounter(G))
             continue;
-        auto &P = *pq.top();
-        pq.pop();
+        auto &P = assign(G.getName(), 1);
         P.globals.insert({G.getName(), true});
-        P.weight += 1;
-        pq.push(&P);
     }
 
     bool verified = verify_partitioning(partitions, M, fvars, gvars);
@@ -1606,6 +1618,7 @@ struct ShardTimers {
     ImageTimer deserialize;
     ImageTimer materialize;
     ImageTimer construct;
+    ImageTimer lookup;
     // impl timers
     ImageTimer unopt;
     ImageTimer optimize;
@@ -1620,11 +1633,12 @@ struct ShardTimers {
         StringRef sep = "===-------------------------------------------------------------------------===";
         out << formatv("{0}\n{1}\n{0}\n", sep, fmt_align(name + " : " + desc, AlignStyle::Center, sep.size()));
         auto total = deserialize.elapsed + materialize.elapsed + construct.elapsed +
-            unopt.elapsed + optimize.elapsed + opt.elapsed + obj.elapsed + asm_.elapsed;
+            lookup.elapsed + unopt.elapsed + optimize.elapsed + opt.elapsed + obj.elapsed + asm_.elapsed;
         out << "Time (s)  Name  Description\n";
         deserialize.print(out, clear);
         materialize.print(out, clear);
         construct.print(out, clear);
+        lookup.print(out, clear);
         unopt.print(out, clear);
         optimize.print(out, clear);
         opt.print(out, clear);
@@ -1987,6 +2001,49 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
     assert(threads);
     assert(workers && workers <= threads);
     assert(unopt_out || opt_out || obj_out || asm_out);
+    // Only cache native text for standalone images. Serialized objects,
+    // relocation metadata and any requested intermediate outputs are rebuilt.
+    // Pass options set by JULIA_LLVM_ARGS are not part of the key.
+    ObjCache *cache = nullptr;
+    std::string context;
+    const char *enable_cache = getenv("JULIA_EXPERIMENTAL_AOT_CACHE");
+    const char *cache_path = getenv("JULIA_OBJCACHE_PATH");
+    if (name == "text" && obj_out && !unopt_out && !opt_out && !asm_out &&
+        enable_cache && !strcmp(enable_cache, "1") && !jl_options.incremental &&
+        !getenv("JULIA_LLVM_ARGS") && cache_path && *cache_path &&
+        !jl_options.target_sanitize_memory && !jl_options.target_sanitize_address &&
+        !jl_options.target_sanitize_thread && !jl_options.code_coverage && !jl_options.malloc_log)
+        cache = jl_ExecutionEngine->imageCache();
+    if (cache) {
+        raw_string_ostream key(context);
+        key << "jl.aot.v1" << '\0' << TM.getTargetTriple().str() << '\0'
+            << TM.getTargetCPU() << '\0' << TM.getTargetFeatureString() << '\0'
+            << (jl_options.cpu_target ? jl_options.cpu_target : "") << '\0'
+            << (unsigned)TM.getOptLevel() << ',' << (unsigned)TM.getCodeModel() << ','
+            << (unsigned)TM.getRelocationModel() << ',' << (int)jl_options.opt_level << ','
+            << (int)jl_options.opt_level_min << ',' << (int)jl_options.debug_level << ','
+            << (int)jl_options.fast_math;
+        key.flush();
+    }
+    auto emit = [&](Module &mod, ShardTimers &timer) {
+        if (!cache)
+            return add_output_impl(mod, TM, timer, unopt_out, opt_out, obj_out, asm_out);
+        std::optional<ObjCache::Miss> miss;
+        timer.lookup.startTimer();
+        auto buffer = cache->lookup(mod, context, miss);
+        timer.lookup.stopTimer();
+        if (buffer) {
+            timer.lookup.desc = "Reuse cached image object";
+            AOTOutputs result;
+            auto bytes = buffer->getBuffer();
+            result.obj.append(bytes.begin(), bytes.end());
+            return result;
+        }
+        auto result = add_output_impl(mod, TM, timer, false, false, true, false);
+        if (miss)
+            cache->store(*miss, StringRef(result.obj.data(), result.obj.size()));
+        return result;
+    };
     // Timers for timing purposes
     TimerGroup timer_group("add_output", ("Time to optimize and emit LLVM module " + name).str());
     SmallVector<ShardTimers, 1> timers(threads);
@@ -1997,6 +2054,8 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
         timers[i].deserialize.init("deserialize_" + idx, "Deserialize module");
         timers[i].materialize.init("materialize_" + idx, "Materialize declarations");
         timers[i].construct.init("construct_" + idx, "Construct partitioned definitions");
+        if (cache)
+            timers[i].lookup.init("lookup_" + idx, "Look up image object");
         timers[i].unopt.init("unopt_" + idx, "Emit unoptimized bitcode");
         timers[i].optimize.init("optimize_" + idx, "Optimize shard");
         timers[i].opt.init("opt_" + idx, "Emit optimized bitcode");
@@ -2032,7 +2091,7 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
                 emit_offset_table(M, T_size, gvars, "jl_gvar", "_0"); // module flag "julia.mv.suffix"
                 M.getGlobalVariable("jl_gvar_idxs")->setName("jl_gvar_idxs_0");
             }
-            outputs[0] = add_output_impl(M, TM, timers[0], unopt_out, opt_out, obj_out, asm_out);
+            outputs[0] = emit(M, timers[0]);
         }
         output_timer.stopTimer();
         // Don't need M anymore
@@ -2058,7 +2117,7 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
             G.setName("jl_ext_" + Twine(counter++));
         }
     }
-    auto partitions = partitionModule(M, threads);
+    auto partitions = partitionModule(M, threads, cache != nullptr);
     partition_timer.stopTimer();
 
     serialize_timer.startTimer();
@@ -2128,7 +2187,7 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
                             CU->replaceOperandWith(0, topfile);
                     timers[i].construct.stopTimer();
 
-                    outputs[i] = add_output_impl(*M, TM, timers[i], unopt_out, opt_out, obj_out, asm_out);
+                    outputs[i] = emit(*M, timers[i]);
                 }
                 // Merge this thread's time trace into the main thread
                 if (jl_is_timing_trace)

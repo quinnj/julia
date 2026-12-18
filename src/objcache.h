@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <optional>
 
 #include <llvm/ADT/FunctionExtras.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
@@ -38,6 +39,20 @@ public:
     ~ObjCache() JL_NOTSAFEPOINT;
     std::unique_ptr<llvm::MemoryBuffer>
     get(llvm::Module &M, CompileFn Compile) JL_CANSAFEPOINT_ENTER_LEAVE;
+    using Hash = std::array<uint8_t, 20>;
+
+    // Image workers have no Julia task. They can use the native part of an
+    // initialized cache, but cannot enter the runtime to read DEPOT_PATH.
+    struct Miss {
+        Hash Key;
+        size_t Weight;
+        double LookupMs;
+        uint64_t CompileStart;
+    };
+    bool ready() const JL_NOTSAFEPOINT;
+    std::unique_ptr<llvm::MemoryBuffer>
+    lookup(llvm::Module &M, llvm::StringRef Context, std::optional<Miss> &miss) JL_NOTSAFEPOINT;
+    void store(const Miss &miss, llvm::StringRef Obj) JL_NOTSAFEPOINT;
     // Generic key/value interface for other compilation caches (e.g. GPU
     // kernels) that want to share the objcache's storage and LRU eviction.
     // Keys are content hashes: entries are write-once and must be immutable,
@@ -66,8 +81,6 @@ public:
     // which must not exist yet. Returns an empty string or a description of the error.
     std::string compact(const char *Dir) JL_CANSAFEPOINT_ENTER_LEAVE;
     void shutdown() JL_NOTSAFEPOINT;
-
-    using Hash = std::array<uint8_t, 20>;
 
 protected:
     void writerThread();

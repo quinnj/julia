@@ -101,4 +101,53 @@ end
             end
         end
     end
+
+    # An extra function can renumber the global slots of other shards.
+    # Check both the new call and data references in the unchanged methods.
+    @testset "relink cached image after method insertion" begin
+        mktempdir() do dir
+            proj = joinpath(dir, "Hello")
+            cp(joinpath(TRIM_DIR, "Hello"), proj)
+            src = joinpath(proj, "src", "Hello.jl")
+            with_vendored_depot() do
+                Pkg.activate(proj)
+                Pkg.instantiate()
+            end
+            for extra in (false, true)
+                defs = extra ? "Base.@noinline increment(x) = x + 2" : ""
+                shift = extra ? "increment(x)" : "x"
+                write(src, """
+                    module Hello
+                    $defs
+                    for i in 1:64
+                        g = Symbol(:values_, i)
+                        @eval begin
+                            const \$g = Int[\$i, \$(i + 1)]
+                            Base.@noinline term(::Val{\$i}, x) = @inbounds \$g[1 + (x & 1)] * x
+                        end
+                    end
+                    @generated function score(x::Int)
+                        foldl((a, b) -> :(\$a + \$b), [:(term(Val(\$i), x)) for i in 1:64])
+                    end
+                    function @main(args::Vector{String})::Cint
+                        x = length(args)
+                        return Cint($shift + score(x) % 83)
+                    end
+                    end
+                    """)
+                dest = mktempdir(dir)
+                withenv("JULIA_EXPERIMENTAL_AOT_CACHE" => "1", "JULIA_OBJCACHE" => "1",
+                        "JULIA_OBJCACHE_PATH" => joinpath(dir, "cache"), "JULIA_IMAGE_THREADS" => "4") do
+                    run_juliac(String["--output-exe", "hello", "--trim=safe",
+                                      "--experimental", proj, "--bundle", dest])
+                end
+                exe = joinpath(dest, "bin", "hello" * splitext(Base.julia_exename())[2])
+                for x in 1:3
+                    args = fill("arg", x)
+                    expected = x + 2 * extra + sum(i -> (i + (x & 1)) * x, 1:64) % 83
+                    @test run(ignorestatus(`$exe $args`)).exitcode == expected
+                end
+            end
+        end
+    end
 end

@@ -20,6 +20,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/AttributeMask.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/Transforms/IPO/StripDeadPrototypes.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -1112,8 +1113,29 @@ static void injectCRTAlias(Module &M, StringRef name, StringRef alias, FunctionT
     builder.CreateRet(val);
 }
 
+namespace {
+// A shard's global indices can change even when its code, names and local
+// ordering do not. Keep these maps in the uncached metadata object when
+// emitting cached text. Offsets and target-specific tables stay with the code.
+struct ShardIndices {
+    SmallVector<uint32_t, 0> fvars;
+    SmallVector<uint32_t, 0> gvars;
+};
+} // anonymous namespace
+
+static GlobalVariable *emit_indices(Module &M, ArrayRef<uint32_t> indices, const Twine &name) {
+    auto *values = ConstantDataArray::get(M.getContext(), indices);
+    auto *G = new GlobalVariable(M, values->getType(), true, GlobalVariable::ExternalLinkage,
+                                 values, name);
+    G->setVisibility(GlobalValue::HiddenVisibility);
+    G->setDSOLocal(true);
+    return G;
+}
+
 // See src/processor.h for documentation about this table. Corresponds to jl_image_shard_t.
-static GlobalVariable *emit_shard_table(Module &M, Type *T_size, Type *T_psize, unsigned threads) {
+static GlobalVariable *emit_shard_table(Module &M, Type *T_size, Type *T_psize, unsigned threads,
+                                        ArrayRef<ShardIndices> indices) {
+    assert(indices.empty() || indices.size() == threads);
     SmallVector<Constant *, 0> tables(sizeof(jl_image_shard_t) / sizeof(void *) * threads);
     for (unsigned i = 0; i < threads; i++) {
         auto suffix = "_" + std::to_string(i);
@@ -1127,9 +1149,13 @@ static GlobalVariable *emit_shard_table(Module &M, Type *T_size, Type *T_psize, 
         auto table = tables.data() + i * sizeof(jl_image_shard_t) / sizeof(void *);
         table[offsetof(jl_image_shard_t, fvar_count) / sizeof(void*)] = create_gv("jl_fvar_count", true);
         table[offsetof(jl_image_shard_t, fvar_ptrs) / sizeof(void*)] = create_gv("jl_fvar_ptrs", true);
-        table[offsetof(jl_image_shard_t, fvar_idxs) / sizeof(void*)] = create_gv("jl_fvar_idxs", true);
+        table[offsetof(jl_image_shard_t, fvar_idxs) / sizeof(void*)] = indices.empty()
+            ? create_gv("jl_fvar_idxs", true)
+            : emit_indices(M, indices[i].fvars, "jl_fvar_idxs" + suffix);
         table[offsetof(jl_image_shard_t, gvar_offsets) / sizeof(void*)] = create_gv("jl_gvar_offsets", true);
-        table[offsetof(jl_image_shard_t, gvar_idxs) / sizeof(void*)] = create_gv("jl_gvar_idxs", true);
+        table[offsetof(jl_image_shard_t, gvar_idxs) / sizeof(void*)] = indices.empty()
+            ? create_gv("jl_gvar_idxs", true)
+            : emit_indices(M, indices[i].gvars, "jl_gvar_idxs" + suffix);
         table[offsetof(jl_image_shard_t, clone_slots) / sizeof(void*)] = create_gv("jl_clone_slots", true);
         table[offsetof(jl_image_shard_t, clone_ptrs) / sizeof(void*)] = create_gv("jl_clone_ptrs", true);
         table[offsetof(jl_image_shard_t, clone_idxs) / sizeof(void*)] = create_gv("jl_clone_idxs", true);
@@ -1921,8 +1947,8 @@ static void materializePreserved(Module &M, Partition &partition) {
     }
 }
 
-// Reconstruct jl_fvars, jl_gvars, jl_fvars_idxs, and jl_gvars_idxs from the partition
-static void construct_vars(Module &M, Partition &partition, StringRef suffix) {
+// Reconstruct the function and global variable tables from the partition.
+static void construct_vars(Module &M, Partition &partition, StringRef suffix, ShardIndices *indices) {
     SmallVector<std::pair<uint32_t, GlobalValue *>> fvar_pairs;
     fvar_pairs.reserve(partition.fvars.size());
     for (auto &fvar : partition.fvars) {
@@ -1962,18 +1988,14 @@ static void construct_vars(Module &M, Partition &partition, StringRef suffix) {
     auto T_size = M.getDataLayout().getIntPtrType(M.getContext());
     emit_table(M, fvars, "jl_fvars", PointerType::getUnqual(T_size->getContext()));
     emit_offset_table(M, T_size, gvars, "jl_gvar", suffix);
-    auto fidxs = ConstantDataArray::get(M.getContext(), fvar_idxs);
-    auto fidxs_var = new GlobalVariable(M, fidxs->getType(), true,
-                                        GlobalVariable::ExternalLinkage,
-                                        fidxs, "jl_fvar_idxs");
-    fidxs_var->setVisibility(GlobalValue::HiddenVisibility);
-    fidxs_var->setDSOLocal(true);
-    auto gidxs = ConstantDataArray::get(M.getContext(), gvar_idxs);
-    auto gidxs_var = new GlobalVariable(M, gidxs->getType(), true,
-                                        GlobalVariable::ExternalLinkage,
-                                        gidxs, "jl_gvar_idxs" + suffix);
-    gidxs_var->setVisibility(GlobalValue::HiddenVisibility);
-    gidxs_var->setDSOLocal(true);
+    if (indices) {
+        indices->fvars = std::move(fvar_idxs);
+        indices->gvars = std::move(gvar_idxs);
+    }
+    else {
+        emit_indices(M, fvar_idxs, "jl_fvar_idxs");
+        emit_indices(M, gvar_idxs, "jl_gvar_idxs" + suffix);
+    }
 }
 
 template<typename CB>
@@ -1996,7 +2018,8 @@ static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
 template<typename ModuleReleasedFunc>
 static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, StringRef name, unsigned threads, unsigned workers,
                 bool unopt_out, bool opt_out, bool obj_out, bool asm_out,
-                JobserverClient *jobserver, ModuleReleasedFunc module_released) {
+                JobserverClient *jobserver, ModuleReleasedFunc module_released,
+                SmallVectorImpl<ShardIndices> *indices) {
     SmallVector<AOTOutputs, 16> outputs(threads);
     assert(threads);
     assert(workers && workers <= threads);
@@ -2014,9 +2037,15 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
         !jl_options.target_sanitize_memory && !jl_options.target_sanitize_address &&
         !jl_options.target_sanitize_thread && !jl_options.code_coverage && !jl_options.malloc_log)
         cache = jl_ExecutionEngine->imageCache();
+    // Size the storage before dispatch. Each worker owns a distinct element,
+    // and the metadata module is emitted after all workers have joined.
+    if (cache && indices && threads > 1)
+        indices->resize(threads);
+    else
+        indices = nullptr;
     if (cache) {
         raw_string_ostream key(context);
-        key << "jl.aot.v1" << '\0' << TM.getTargetTriple().str() << '\0'
+        key << "jl.aot.v3" << '\0' << TM.getTargetTriple().str() << '\0'
             << TM.getTargetCPU() << '\0' << TM.getTargetFeatureString() << '\0'
             << (jl_options.cpu_target ? jl_options.cpu_target : "") << '\0'
             << (unsigned)TM.getOptLevel() << ',' << (unsigned)TM.getCodeModel() << ','
@@ -2177,7 +2206,7 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
 
                     timers[i].construct.startTimer();
                     std::string suffix = "_" + std::to_string(i);
-                    construct_vars(*M, partitions[i], suffix);
+                    construct_vars(*M, partitions[i], suffix, indices ? &(*indices)[i] : nullptr);
                     M->setModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(M->getContext(), suffix));
                     // The DICompileUnit file is not used for anything, but ld64 requires it be a unique string per object file
                     // or it may skip emitting debug info for that file. Here set it to ./julia#N
@@ -2185,6 +2214,12 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
                     if (M->getNamedMetadata("llvm.dbg.cu"))
                         for (auto CU: M->getNamedMetadata("llvm.dbg.cu")->operands())
                             CU->replaceOperandWith(0, topfile);
+                    if (cache) {
+                        // Unused declarations for other shards would otherwise
+                        // change the key when unrelated definitions are added.
+                        ModuleAnalysisManager AM;
+                        StripDeadPrototypesPass().run(*M, AM);
+                    }
                     timers[i].construct.stopTimer();
 
                     outputs[i] = emit(*M, timers[i]);
@@ -2382,8 +2417,10 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     std::string StackProtectorGuard = dataM.getStackProtectorGuard().str();
     unsigned OverrideStackAlignment = dataM.getOverrideStackAlignment();
 
+    SmallVector<ShardIndices, 0> indices;
     auto compile = [&](Module &M, StringRef name, unsigned shards, unsigned workers, JobserverClient *jobserver, auto module_released) {
-        return add_output(M, *SourceTM, name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname, jobserver, module_released);
+        return add_output(M, *SourceTM, name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname,
+                          jobserver, module_released, params->emit_metadata && name == "text" ? &indices : nullptr);
     };
 
     SmallVector<AOTOutputs, 16> sysimg_outputs;
@@ -2599,7 +2636,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             auto target_ids = new GlobalVariable(metadataM, value->getType(), true,
                                         GlobalVariable::InternalLinkage,
                                         value, "jl_dispatch_target_ids");
-            auto shard_table = emit_shard_table(metadataM, T_size, T_psize, shards);
+            auto shard_table = emit_shard_table(metadataM, T_size, T_psize, shards, indices);
             auto ptls = emit_ptls_table(metadataM, T_size, T_ptr);
             auto header = emit_image_header(metadataM, shards, nfvars, ngvars);
             auto AT = ArrayType::get(T_size, sizeof(jl_small_typeof) / sizeof(void*));

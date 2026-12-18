@@ -288,10 +288,17 @@ header.
 
 Before the payload of a native image is loaded, the runtime calls the function
 pointed to by the `jl_image_unpack` symbol in the image.  Typical unpack
-functions are `jl_image_unpack_uncomp`, which does no preprocessing,
-`jl_image_unpack_split`, which maps the `.ji` for a split image, and
-`jl_image_unpack_zstd`/`jl_image_unpack_split_zstd`, which decompress a zstd
-payload.
+functions are `jl_image_unpack_uncomp`, which uses the heap embedded in the
+library or executable, `jl_image_unpack_split`, which maps the `.ji` for a
+split image, and `jl_image_unpack_zstd`/`jl_image_unpack_split_zstd`, which
+decompress a zstd payload.
+
+When the preferred base of an embedded system image heap is free,
+`jl_image_unpack_uncomp` maps a private copy of the image there, so the slides
+need not be applied.  This is done on 64-bit macOS for any native image, and
+on 64-bit Linux when the image is in the main executable.  Otherwise, or with
+`JULIA_IMAGE_FORCE_SLIDE` set, the heap is used where the library or
+executable placed it.
 
 The `.ji` of a split system image is next to its native library, under the
 library's full name with `.ji` appended: `sys.so` uses `sys.so.ji`, and

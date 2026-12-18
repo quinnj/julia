@@ -3951,9 +3951,12 @@ static int jl_image_main_segment(struct dl_phdr_info *info, size_t size, void *c
 }
 #endif
 
-// The native image holds a page-aligned heap. At the preferred address
-// its internal pointers are already correct and those pages can stay
-// shared. Leave the loader and header in the original mapping.
+// The image data of a native image starts on a page boundary, so a second
+// private mapping of the same bytes can put the heap at its preferred base.
+// There its internal pointers are already correct, and the pages that are
+// never written stay shared with the file. The loader still reads the header
+// and loader sections from the original mapping. Returns the new heap, or
+// NULL to use the heap where it is.
 static char *jl_image_map_embedded(const char *data, const jl_ji_header_t *h) JL_NOTSAFEPOINT
 {
 #if defined(_P64) && (defined(_OS_LINUX_) || defined(_OS_DARWIN_))

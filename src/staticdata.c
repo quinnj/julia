@@ -2452,6 +2452,37 @@ static inline int jl_lowest_bit(uint64_t x) JL_NOTSAFEPOINT
 #endif
 }
 
+#if defined(_OS_LINUX_) && defined(MADV_POPULATE_WRITE)
+// Batch the copy-on-write faults for an embedded image. Only advise whole
+// pages that jl_apply_slides will write. A bitmap word spans 64 slots and
+// can straddle a page boundary, so use only words wholly inside the page.
+static void jl_prefault_slides(char *heap, size_t size, const char *bitmap) JL_NOTSAFEPOINT
+{
+    const size_t page = jl_page_size;
+    const size_t stride = 64 * sizeof(uintptr_t);
+    size_t start = -(uintptr_t)heap & (page - 1);
+    size_t pos = start;
+    int saved_errno = errno;
+    for (; pos + page <= size; pos += page) {
+        size_t i = LLT_ALIGN(pos, stride) / stride;
+        size_t end = (pos + page) / stride;
+        while (i < end && !jl_load_unaligned_i64(bitmap + i * sizeof(uint64_t)))
+            i++;
+        if (i != end)
+            continue;
+        if (pos != start && madvise(heap + start, pos - start, MADV_POPULATE_WRITE)) {
+            errno = saved_errno;
+            return;
+        }
+        start = pos + page;
+    }
+    if (pos != start)
+        madvise(heap + start, pos - start, MADV_POPULATE_WRITE);
+    // Failure (e.g. an older kernel) leaves the normal faults to the loader.
+    errno = saved_errno;
+}
+#endif
+
 // NOINLINE to avoid some bad decisions by LLVM (very hot loops).
 static NOINLINE void jl_apply_slides(uintptr_t *heap, uintptr_t slide, const char *sec, size_t size, size_t nwords) JL_NOTSAFEPOINT
 {
@@ -4389,7 +4420,13 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
         }
     }
 
-    jl_apply_slides((uintptr_t*)image_base, s.slide, image_section(buf, h->slides), h->slides.size, nwords);
+    const char *slides = image_section(buf, h->slides);
+#if defined(_OS_LINUX_) && defined(MADV_POPULATE_WRITE)
+    if (!pkg && buf->kind == JL_IMAGE_KIND_SO && !buf->is_split && !buf->data &&
+        s.slide && relocs_is_bitmap(h->slides.size, nwords))
+        jl_prefault_slides(image_base, h->pointer_free_offset, slides);
+#endif
+    jl_apply_slides((uintptr_t*)image_base, s.slide, slides, h->slides.size, nwords);
     jl_apply_binds(&s, (uintptr_t*)image_base, image_section(buf, h->binds), h->binds.size, nwords);
 
     // step 3: get references to special values

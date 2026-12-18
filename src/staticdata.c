@@ -4068,16 +4068,19 @@ JL_DLLEXPORT void jl_image_unpack_zstd(void *handle, jl_image_buf_t *image) JL_C
 #endif
 }
 
-// Load the heap image of a split image. A package image comes with the path of
-// its .ji. Any other image has it beside the library, under the library's full
-// name after following symlinks with ".ji" appended, so "/foo/bar/baz.so.1.2.3"
-// uses "/foo/bar/baz.so.1.2.3.ji".
-static void jl_image_get_split_ji(void *handle, jl_image_buf_t *image, int map) JL_CANSAFEPOINT
+// Package images supply their .ji path. Otherwise append ".ji" to the
+// resolved path of the executable or library that contains the image.
+// For example, "/foo/bar/baz.so.1.2.3" uses "/foo/bar/baz.so.1.2.3.ji".
+static void jl_image_get_split_ji(jl_image_buf_t *image, int map) JL_CANSAFEPOINT
 {
     char lib_ji_path[JL_PATH_MAX];
     const char *ji_path = image->ji_path;
     if (!ji_path) {
-        const char *lib_path = jl_pathname_for_handle(handle);
+        // A static image has no handle. On ELF the executable's name is
+        // empty, so use the path already resolved during initialization.
+        const char *lib_path = jl_pathname_for_symbol((void*)image->pointers);
+        if (lib_path && !*lib_path)
+            lib_path = jl_options.julia_bin;
         if (!lib_path)
             jl_error("unable to find path to native image\n");
         uv_fs_t req;
@@ -4113,14 +4116,14 @@ JL_DLLEXPORT void jl_image_unpack_split(void *handle, jl_image_buf_t *image) JL_
 {
     image->is_split = 1;
     jl_image_load_metadata(handle, image);
-    jl_image_get_split_ji(handle, image, 1);
+    jl_image_get_split_ji(image, 1);
 }
 
 JL_DLLEXPORT void jl_image_unpack_split_zstd(void *handle, jl_image_buf_t *image) JL_CANSAFEPOINT
 {
     image->is_split = 1;
     jl_image_load_metadata(handle, image);
-    jl_image_get_split_ji(handle, image, 0);
+    jl_image_get_split_ji(image, 0);
     char *comp_data = (char*)image->data;
     if (comp_data == NULL) // mismatched .ji
         return;

@@ -101,4 +101,52 @@ end
             end
         end
     end
+
+    # A split image linked into an executable finds its heap next to the real binary.
+    if Sys.islinux() || Sys.isapple()
+        @testset "split executable" begin
+            mktempdir() do dir
+                exe = joinpath(dir, "split")
+                obj = exe * ".a"
+                cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -t1,0 --project=$JULIAC_PROJECT`,
+                             "JULIA_DEPOT_PATH" => depot_env())
+                script = """
+                include(joinpath(dirname(Base.find_package("JuliaC")), "scripts", "juliac-trim-base.jl"))
+                const token = Ref{Cint}(42)
+                function entry(argc::Cint, argv::Ptr{Ptr{Cchar}})::Cint
+                    return token[] == 42 && argc == 2 ? 0 : 3
+                end
+                Base.Experimental.entrypoint(entry, (Cint, Ptr{Ptr{Cchar}}))
+                Base._ccallable("main", Cint, Tuple{typeof(entry), Cint, Ptr{Ptr{Cchar}}})
+
+                function build()
+                    C = Base.Compiler
+                    Base.__finish_build()
+                    C.wait_and_disable_finalizers()
+                    code = C.collect_and_infer_code(UInt[Base.get_world_counter()]; trim = true, compile_all = false)
+                    C.TrimVerifier.verify_typeinf_trim(devnull, code.codeinfos, false)
+                    native = C.create_native(code; use_method_roots = false)
+                    heap = C.serialize_heap(code, native; trim = true, split = true, strip_ir = true)
+                    C.write_image!(heap, native; o = unsafe_string(Base.JLOptions().outputo),
+                                   ji = unsafe_string(Base.JLOptions().outputji))
+                    GC.enable_finalizers(true)
+                    return nothing
+                end
+                var"#__write_compiler_output__#" = build
+                """
+                link = """
+                using JuliaC
+                img = JuliaC.ImageRecipe(; output_type = "--output-exe", img_path = ARGS[1])
+                JuliaC.link_products(JuliaC.LinkRecipe(; image_recipe = img, outname = ARGS[2]))
+                """
+                run(`$cmd --strip-ir --strip-metadata --output-o $obj --output-ji $exe.ji -e $script`)
+                run(`$cmd -e $link -- $obj $exe`)
+                alias = joinpath(dir, "alias")
+                symlink(exe, alias)
+                @test success(addenv(`$exe arg`, "JULIA_NUM_THREADS" => "1,0"))
+                @test success(addenv(`$alias arg`, "JULIA_NUM_THREADS" => "1,0",
+                                      "JULIA_IMAGE_FORCE_SLIDE" => "1"))
+            end
+        end
+    end
 end

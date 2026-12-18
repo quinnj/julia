@@ -707,6 +707,14 @@ static void add_features(Function *F, TargetSpec &spec)
         F->addFnAttr("target-features", spec.cpu_features);
     }
     F->addFnAttr("target-cpu", spec.cpu_name);
+    // Invocation wrappers normally skip optimization to save compile time.
+    // A min_size clone can use the optimizing instruction selector without
+    // changing optnone on user code or on other clones of the same wrapper.
+    if (F->hasFnAttribute("julia.mv.wrapper")) {
+        F->removeFnAttr("julia.mv.wrapper");
+        if (spec.min_size)
+            F->removeFnAttr(Attribute::OptimizeNone);
+    }
     if (!F->hasFnAttribute(Attribute::OptimizeNone)) {
         if (spec.opt_size) {
             F->addFnAttr(Attribute::OptimizeForSize);

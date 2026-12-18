@@ -1187,6 +1187,7 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
         if (image_options.trim) {
             if (jl_is_method(v)) {
                 jl_method_t *m = (jl_method_t *)v;
+                defer_field_change((jl_value_t*)m, (jl_value_t**)&m->interferences);
                 defer_field_change((jl_value_t*)m, (jl_value_t**)&m->specializations);
                 if (jl_is_svec(jl_atomic_load_relaxed(&m->specializations)))
                     defer_field_change((jl_value_t*)m, (jl_value_t**)&m->speckeyset);
@@ -2771,6 +2772,34 @@ static void jl_prune_idset(jl_serializer_state *s, jl_value_t **pkeys, jl_value_
     record_deferred_field_change(s, pkeyset, (jl_value_t*)jl_atomic_load_relaxed(&keyset2));
 }
 
+// Only methods that survive trimming can compete for dispatch in the image.
+// Preserve the relative order of those entries without keeping other methods
+// alive through the interference sets of the original method table.
+static void jl_prune_method_interferences(jl_serializer_state *s, jl_method_t *m) JL_CANSAFEPOINT JL_GC_DISABLED
+{
+    jl_genericmemory_t *keys = jl_atomic_load_relaxed(&m->interferences);
+    // A reference from elsewhere in the program already kept the entire
+    // set alive. Reuse it so those references still alias this field.
+    if (keys->length == 0 || ptrhash_has(&serialization_order, keys)) {
+        record_deferred_field_change(s, (jl_value_t**)&m->interferences, (jl_value_t*)keys);
+        return;
+    }
+    arraylist_t live;
+    arraylist_new(&live, 0);
+    for (size_t i = 0; i < keys->length; i++) {
+        jl_value_t *other = jl_genericmemory_ptr_ref(keys, i);
+        if (other && ptrhash_has(&serialization_order, other))
+            arraylist_push(&live, other);
+    }
+    if (live.len != keys->length) {
+        keys = jl_alloc_memory_any(live.len);
+        for (size_t i = 0; i < live.len; i++)
+            jl_genericmemory_ptr_set(keys, i, (jl_value_t*)live.items[i]);
+    }
+    arraylist_free(&live);
+    record_deferred_field_change(s, (jl_value_t**)&m->interferences, (jl_value_t*)keys);
+}
+
 static void jl_prune_method_specializations(jl_serializer_state *s, jl_method_t *m) JL_CANSAFEPOINT JL_GC_DISABLED
 {
     jl_value_t *specializations = jl_atomic_load_relaxed(&m->specializations);
@@ -3404,8 +3433,10 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
             jl_value_t *v = (jl_value_t*)serialization_queue.items[i];
             if (jl_is_method(v)) {
                 jl_method_t *m = (jl_method_t*)v;
-                if (image_options.trim)
+                if (image_options.trim) {
+                    jl_prune_method_interferences(&s, m);
                     jl_prune_method_specializations(&s, m);
+                }
                 trim_array_memory((jl_array_t*)get_replaceable_field((jl_value_t**)&m->roots, 1));
                 trim_array_memory((jl_array_t*)get_replaceable_field((jl_value_t**)&m->root_blocks, 1));
             }

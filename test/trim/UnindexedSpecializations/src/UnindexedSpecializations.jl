@@ -17,12 +17,42 @@ code_typed(h, (Vector, Vector))
 const MIS = Any[mi for mi in Base.specializations(only(methods(g)))]
 @assert length(MIS) == 2 && all(mi -> Base.unwrap_unionall(mi.specTypes).hash == 0, MIS)
 
+# These signatures intersect at Type{Union{}}. Retain the overlap
+# between the compiled methods without pulling in the unused method.
+struct A end
+struct B end
+struct C end
+@noinline pick(::Type{<:A}) = 1
+@noinline pick(::Type{<:B}) = 2
+@noinline pick(::Type{<:C}) = 3
+const left = which(pick, (Type{A},))
+const right = which(pick, (Type{B},))
+@noinline single(::Type{<:A}) = 5
+@noinline single(::Type{<:C}) = 6
+const survivor = which(single, (Type{A},))
+@assert isassigned(survivor.interferences, 1)
+
+# An explicitly retained set has observable identity, including its capacity.
+@noinline saved(::Type{<:A}) = 7
+@noinline saved(::Type{<:B}) = 8
+const observed = which(saved, (Type{A},))
+const peers = observed.interferences
+@assert isassigned(peers, 1)
+
+function only_interference(a, b)
+    keys = a.interferences
+    return !isempty(keys) && keys[1] === b && !isassigned(keys, 2)
+end
+
 function @main(args::Vector{String})::Cint
     println(Core.stdout, length(MIS), " ", length(Memory{Any}(undef, 0)))
     s = Base.IdSet{Any}()
     push!(s, :a)
     push!(s, :b)
     println(Core.stdout, length(s), " ", :a in s, " ", :c in s)
+    println(Core.stdout, pick(A) + pick(B), " ", only_interference(left, right), " ", only_interference(right, left))
+    println(Core.stdout, single(A), " ", isempty(survivor.interferences))
+    println(Core.stdout, saved(A), " ", observed.interferences === peers)
     return 0
 end
 

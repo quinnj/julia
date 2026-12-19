@@ -692,6 +692,32 @@ JL_DLLEXPORT int8_t jl_gc_is_in_finalizer(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_wakeup_thread(int16_t tid) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_wakeup_threadpool(int8_t tpid) JL_NOTSAFEPOINT;
 
+// Pluggable external network/event poller hooks for the task scheduler.
+// `poll_fn(timeout_ms, poll_ctx)` runs on an idle Julia worker thread (JL_CANSAFEPOINT):
+//   - timeout_ms == 0: non-blocking poll; return > 0 if tasks were scheduled, 0 if idle, < 0 to fall back.
+//   - timeout_ms <  0: block until an I/O event, internal timer, or `wake_fn` fires; return >= 0 or < 0 to fall back.
+//   - timeout_ms >  0: block for at most `timeout_ms` milliseconds.
+// `poll_fn` must return promptly once ready tasks are scheduled (not loop indefinitely),
+// and any blocking wait inside `poll_fn` must enter a GC-safe region (e.g. `@ccall gc_safe=true`
+// or `jl_gc_safe_enter`/`jl_gc_safe_leave`).
+// `wake_fn(wake_ctx)` must be pure C, JL_NOTSAFEPOINT, zero-allocation, and safe from foreign OS threads.
+typedef int (*jl_netpoll_poll_fn_t)(int timeout_ms, void *poll_ctx);
+typedef void (*jl_netpoll_wake_fn_t)(void *wake_ctx);
+
+// Context for the built-in `jl_netpoll_wake_eventfd` and `jl_netpoll_wake_pipe` helpers.
+// `wake` coalesces writes with `sig` (0 -> 1). The poller must drain `fd` before
+// resetting `sig` to 0 (release), so a concurrent wake cannot be drained while leaving `sig == 1`.
+typedef struct {
+    int32_t fd;
+    _Atomic(uint32_t) sig;
+} jl_netpoll_fd_wake_t;
+
+JL_DLLEXPORT int jl_register_netpoll(jl_netpoll_poll_fn_t poll_fn, jl_netpoll_wake_fn_t wake_fn,
+                                     void *poll_ctx, void *wake_ctx) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_unregister_netpoll(void) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_netpoll_wake_eventfd(void *ctx) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_netpoll_wake_pipe(void *ctx) JL_NOTSAFEPOINT;
+
 JL_DLLEXPORT int jl_getaffinity(int16_t tid, char *mask, int cpumasksize);
 JL_DLLEXPORT int jl_setaffinity(int16_t tid, char *mask, int cpumasksize);
 

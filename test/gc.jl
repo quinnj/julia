@@ -370,3 +370,88 @@ GC.enable(true); GC.gc(false) # incremental collection
         Libc.free(p)
     end
 end
+
+@static if Base.USING_STOCK_GC
+@testset "small heap-size-hint and heap-target-increment" begin
+    # Verify that --heap-target-increment and small --heap-size-hint take effect
+    # from startup (before reaching the default ~45 MiB / ~12 MiB collection floor)
+    # and govern steady-state collection frequency.
+    startup_prog = """
+        const SINK = Ref{Any}()
+        @noinline function alloc_loop(n)
+            p0 = Base.gc_num().pause
+            s = 0
+            for i in 1:n
+                v = Vector{UInt8}(undef, 4096)
+                @inbounds v[1] = UInt8(i & 0xff)
+                SINK[] = v
+                s += @inbounds (SINK[]::Vector{UInt8})[1]
+            end
+            return (Base.gc_num().pause - p0, s)
+        end
+        pauses, _ = alloc_loop(5000) # ~20 MiB
+        println(pauses)
+    """
+    p_inc = parse(Int, readchomp(`$(Base.julia_cmd()) --startup-file=no --heap-target-increment=2M -e $startup_prog`))
+    @test p_inc >= 5
+
+    # 250 MiB non-GC reserve + 8 MiB heap => user_max = 6.4 MiB (< default floor)
+    p_hint = parse(Int, readchomp(`$(Base.julia_cmd()) --startup-file=no --heap-size-hint=258M -e $startup_prog`))
+    @test p_hint >= 2
+
+    # Steady-state churn under a small heap-size-hint should keep collecting at the
+    # hinted budget rather than bouncing back up to the default collection floor.
+    steady_prog = """
+        const SINK = Ref{Any}()
+        @noinline function churn(n)
+            s = 0
+            for i in 1:n
+                v = Vector{UInt8}(undef, 2048)
+                @inbounds v[1] = UInt8(i & 0xff)
+                SINK[] = v
+                s += @inbounds (SINK[]::Vector{UInt8})[1]
+            end
+            return s
+        end
+        churn(10)
+        p0 = Base.gc_num().pause
+        churn(40_000) # ~80 MiB
+        println(Base.gc_num().pause - p0)
+    """
+    p_steady = parse(Int, readchomp(`$(Base.julia_cmd()) --startup-file=no --heap-size-hint=258M -e $steady_prog`))
+    @test p_steady >= 10
+
+    # Surplus empty pool pages should be returned to the OS when the active target
+    # interval is smaller than the default floor.
+    if Sys.islinux() && isfile("/proc/self/smaps_rollup") && Sys.WORD_SIZE == 64
+        pool_prog = """
+            function active_rss_kb()
+                rss = 0; lazy = 0
+                for line in eachline("/proc/self/smaps_rollup")
+                    startswith(line, "Rss:") && (rss = parse(Int, split(line)[2]))
+                    startswith(line, "LazyFree:") && (lazy = parse(Int, split(line)[2]))
+                end
+                return rss - lazy
+            end
+            @noinline function burst_and_measure(n)
+                v = Vector{Ref{NTuple{8,Int}}}(undef, n)
+                for i in 1:n
+                    v[i] = Ref((i, i+1, i+2, i+3, i+4, i+5, i+6, i+7))
+                end
+                peak = active_rss_kb()
+                return (peak, length(v))
+            end
+            burst_and_measure(10)
+            GC.gc(true)
+            peak_kb, _ = burst_and_measure(500_000) # ~32 MiB of 64-byte pool objects
+            GC.gc(true); GC.gc(true)
+            after_kb = active_rss_kb()
+            println(peak_kb - after_kb)
+        """
+        for flag in ("--heap-target-increment=2M", "--heap-size-hint=258M")
+            reclaimed_kb = parse(Int, readchomp(`$(Base.julia_cmd()) --startup-file=no --gcthreads=1,0 $flag -e $pool_prog`))
+            @test reclaimed_kb >= 16 * 1024
+        end
+    end
+end
+end

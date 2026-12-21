@@ -2077,6 +2077,7 @@ if threadpoolsize(:default) > 1
 end
 
 module NetpollTest
+    const Nfds = Sys.islinux() ? Culong : Cuint
     const POLLIN = Int16(0x0001)
     const F_GETFL = Cint(3)
     const F_SETFL = Cint(4)
@@ -2090,13 +2091,13 @@ module NetpollTest
 
     mutable struct FdWakeCtx
         fd::Int32
-        sig::UInt32
+        @atomic sig::UInt32
     end
 
     function set_nonblock(fd::Cint)
-        flags = @ccall fcntl(fd::Cint, F_GETFL::Cint, 0::Cint)::Cint
+        flags = @ccall fcntl(fd::Cint, F_GETFL::Cint)::Cint
         flags >= 0 || error("fcntl F_GETFL failed")
-        @ccall(fcntl(fd::Cint, F_SETFL::Cint, (flags | O_NONBLOCK)::Cint)::Cint) == 0 || error("fcntl F_SETFL failed")
+        @ccall(fcntl(fd::Cint, F_SETFL::Cint; (flags | O_NONBLOCK)::Cint)::Cint) == 0 || error("fcntl F_SETFL failed")
     end
 
     function make_pipe()
@@ -2121,31 +2122,38 @@ module NetpollTest
     const DATA_R = Ref{Cint}(-1)
     const WAITER = Ref{Union{Nothing, Task}}(nothing)
     const WAITER_LOCK = Threads.SpinLock()
+    const SELF_UNREGISTER = Threads.Atomic{Int}(0)
+    const UV_EVENTS = Threads.Atomic{Int}(0)
     const POLL_CALLS = Threads.Atomic{Int}(0)
     const IN_BLOCKING_POLL = Threads.Atomic{Int}(0)
     const DATA_EVENTS = Threads.Atomic{Int}(0)
     const WAKE_EVENTS = Threads.Atomic{Int}(0)
     const DRAIN_BUF = Vector{UInt8}(undef, 64)
-    const POLLFDS = Vector{PollFD}(undef, 2)
+    const POLLFDS = Vector{PollFD}(undef, 3)
 
-    function poll_cb(timeout_ms::Cint, ::Ptr{Cvoid})::Cint
-        Threads.atomic_add!(POLL_CALLS, 1)
+    function poll_cb(timeout_ms::Cint, backend_fd::Cint, ::Ptr{Cvoid})::Cint
+        if Threads.atomic_add!(POLL_CALLS, 1) == 0
+            SELF_UNREGISTER[] = @ccall jl_unregister_netpoll()::Cint
+        end
         wr = WAKE_R[]
         dr = DATA_R[]
         @inbounds POLLFDS[1] = PollFD(wr, POLLIN, Int16(0))
         @inbounds POLLFDS[2] = PollFD(dr, POLLIN, Int16(0))
+        POLLFDS[3] = PollFD(backend_fd, POLLIN, Int16(0))
         blocking = timeout_ms != 0
         blocking && Threads.atomic_add!(IN_BLOCKING_POLL, 1)
-        n = @ccall gc_safe=true poll(POLLFDS::Ptr{PollFD}, 2::Cuint, timeout_ms::Cint)::Cint
+        n = @ccall gc_safe=true poll(POLLFDS::Ptr{PollFD}, 3::Nfds, timeout_ms::Cint)::Cint
         blocking && Threads.atomic_sub!(IN_BLOCKING_POLL, 1)
         n <= 0 && return Cint(0)
+        if POLLFDS[3].revents & POLLIN != 0
+            Threads.atomic_add!(UV_EVENTS, 1)
+        end
         woken = Cint(0)
         if (@inbounds POLLFDS[1].revents & POLLIN) != 0
             # Drain wake pipe BEFORE clearing `sig` so a concurrent wake cannot be
             # drained while leaving `sig == 1` with an empty pipe.
             drain_fd(wr, DRAIN_BUF)
-            ptr = Ptr{UInt32}(pointer_from_objref(WAKE_CTX[]) + sizeof(Int32))
-            Core.Intrinsics.atomic_pointerset(ptr, UInt32(0), :release)
+            @atomic :release WAKE_CTX[].sig = UInt32(0)
             Threads.atomic_add!(WAKE_EVENTS, 1)
         end
         if (@inbounds POLLFDS[2].revents & POLLIN) != 0
@@ -2164,6 +2172,12 @@ module NetpollTest
         end
         return woken
     end
+
+    function register(poll, wake, ctx)
+        return @ccall jl_register_netpoll(poll::Ptr{Cvoid}, wake::Ptr{Cvoid},
+                                          C_NULL::Ptr{Cvoid}, ctx::Ptr{Cvoid})::Cint
+    end
+    unregister() = @ccall jl_unregister_netpoll()::Cint
 end
 
 @static if Sys.isunix()
@@ -2172,84 +2186,95 @@ end
     # (and jl_netpoll_wake_eventfd on Linux) using a self-contained POSIX pipe + poll(2) poller.
     wake_r, wake_w = NetpollTest.make_pipe()
     data_r, data_w = NetpollTest.make_pipe()
-    NetpollTest.WAKE_R[] = wake_r
-    NetpollTest.DATA_R[] = data_r
-    NetpollTest.WAKE_CTX[] = NetpollTest.FdWakeCtx(wake_w, UInt32(0))
-    NetpollTest.POLL_CALLS[] = 0
-    NetpollTest.DATA_EVENTS[] = 0
-    NetpollTest.WAKE_EVENTS[] = 0
+    try
+        NetpollTest.WAKE_R[] = wake_r
+        NetpollTest.DATA_R[] = data_r
+        ctx = NetpollTest.FdWakeCtx(wake_w, UInt32(0))
+        NetpollTest.WAKE_CTX[] = ctx
+        NetpollTest.POLL_CALLS[] = 0
+        NetpollTest.DATA_EVENTS[] = 0
+        NetpollTest.WAKE_EVENTS[] = 0
+        poll_cb = @cfunction(NetpollTest.poll_cb, Cint, (Cint, Cint, Ptr{Cvoid}))
+        wake = cglobal(:jl_netpoll_wake_pipe)
+        @test NetpollTest.register(C_NULL, wake, C_NULL) == -1
+        @test NetpollTest.register(poll_cb, C_NULL, C_NULL) == -1
+        @test NetpollTest.unregister() == 0
 
-    poll_c = @cfunction(NetpollTest.poll_cb, Cint, (Cint, Ptr{Cvoid}))
-    wake_pipe_ptr = cglobal(:jl_netpoll_wake_pipe)
-    @test wake_pipe_ptr != C_NULL
-
-    # Invalid registrations rejected; unregister when unregistered is a no-op
-    @test @ccall(jl_register_netpoll(C_NULL::Ptr{Cvoid}, wake_pipe_ptr::Ptr{Cvoid}, C_NULL::Ptr{Cvoid}, C_NULL::Ptr{Cvoid})::Cint) == -1
-    @test @ccall(jl_register_netpoll(poll_c::Ptr{Cvoid}, C_NULL::Ptr{Cvoid}, C_NULL::Ptr{Cvoid}, C_NULL::Ptr{Cvoid})::Cint) == -1
-    @ccall jl_unregister_netpoll()::Cvoid
-
-    wake_ctx_ref = NetpollTest.WAKE_CTX
-    GC.@preserve wake_ctx_ref begin
-        wake_ctx_ptr = pointer_from_objref(wake_ctx_ref[])
-        @test @ccall(jl_register_netpoll(poll_c::Ptr{Cvoid}, wake_pipe_ptr::Ptr{Cvoid}, C_NULL::Ptr{Cvoid}, wake_ctx_ptr::Ptr{Cvoid})::Cint) == 0
-        try
-            # Duplicate registration rejected while active
-            @test @ccall(jl_register_netpoll(poll_c::Ptr{Cvoid}, wake_pipe_ptr::Ptr{Cvoid}, C_NULL::Ptr{Cvoid}, wake_ctx_ptr::Ptr{Cvoid})::Cint) == -1
-
-            # Pipe readability wakes waiting Julia tasks via the scheduler poller
-            for iter in 1:20
-                got = Channel{Int}(1)
-                t = @async begin
-                    lock(NetpollTest.WAITER_LOCK)
-                    NetpollTest.WAITER[] = current_task()
-                    unlock(NetpollTest.WAITER_LOCK)
-                    wait()
-                    put!(got, NetpollTest.DATA_EVENTS[])
+        GC.@preserve ctx begin
+            ptr = pointer_from_objref(ctx)
+            @test NetpollTest.register(poll_cb, wake, ptr) == 0
+            try
+                @test NetpollTest.register(poll_cb, wake, ptr) == -1
+                for iter in 1:20
+                    ready = Channel{Nothing}(1)
+                    waiter = @async begin
+                        lock(NetpollTest.WAITER_LOCK)
+                        NetpollTest.WAITER[] = current_task()
+                        unlock(NetpollTest.WAITER_LOCK)
+                        put!(ready, nothing)
+                        wait()
+                        NetpollTest.DATA_EVENTS[]
+                    end
+                    take!(ready)
+                    b = Ref(UInt8(iter))
+                    @test @ccall(write(data_w::Cint, b::Ptr{UInt8}, 1::Csize_t)::Cssize_t) == 1
+                    @test fetch(waiter) == iter
                 end
-                yield()
-                b = Ref{UInt8}(UInt8(iter))
-                @test @ccall(write(data_w::Cint, b::Ptr{UInt8}, 1::Csize_t)::Cssize_t) == 1
-                @test take!(got) >= iter
-                wait(t)
-            end
-            @test NetpollTest.POLL_CALLS[] > 0
-            @test NetpollTest.DATA_EVENTS[] == 20
+                @test NetpollTest.POLL_CALLS[] > 0
+                @test NetpollTest.SELF_UNREGISTER[] == -1
+                @test NetpollTest.DATA_EVENTS[] == 20
 
-            # Coexistence with libuv timers and subprocess pipes
-            t0 = time_ns()
-            sleep(0.05)
-            @test (time_ns() - t0) / 1e6 >= 35
-            @test chomp(read(`$(Base.julia_cmd()) --startup-file=no -e "println(42)"`, String)) == "42"
+                # The external poll must continue servicing libuv timers and pipes.
+                fired = Base.Event()
+                timer = Timer(_ -> notify(fired), 0.01)
+                wait(fired)
+                @test !isopen(timer)
+                @test chomp(read(`$(Base.julia_cmd()) --startup-file=no -e "println(42)"`, String)) == "42"
 
-            # Sibling thread blocked in poll(-1) allows GC and wakes for spawned work + unregister
-            if Threads.nthreads() >= 2
-                deadline = time_ns() + 2_000_000_000
-                while NetpollTest.IN_BLOCKING_POLL[] == 0 && time_ns() < deadline
-                    sleep(0.005)
+                if Threads.threadpoolsize(:default) == 1 && Threads.threadpoolsize(:interactive) == 0
+                    @test NetpollTest.UV_EVENTS[] > 0
                 end
-                GC.gc(true)
-                futs = [Threads.@spawn sum(1:1000) for _ in 1:8]
-                @test sum(fetch, futs) == 8 * 500500
+                if Threads.threadpoolsize(:default) > 1
+                    # Keep this task runnable so only a sibling can block.
+                    deadline = time_ns() + 10_000_000_000
+                    observed = false
+                    while time_ns() < deadline
+                        if NetpollTest.IN_BLOCKING_POLL[] > 0
+                            observed = true
+                            break
+                        end
+                        GC.safepoint()
+                    end
+                    @test observed
+                    GC.gc(true)
+                    futs = [Threads.@spawn sum(1:1000) for _ in 1:8]
+                    @test sum(fetch, futs) == 8 * 500500
+                end
+            finally
+                @test NetpollTest.unregister() == 0
             end
-        finally
-            @ccall jl_unregister_netpoll()::Cvoid
+            @test NetpollTest.unregister() == 0
+            for _ in 1:50
+                @test NetpollTest.register(poll_cb, wake, ptr) == 0
+                @test NetpollTest.unregister() == 0
+            end
         end
-        # Idempotent second unregister and clean re-registration
-        @ccall jl_unregister_netpoll()::Cvoid
-        @test @ccall(jl_register_netpoll(poll_c::Ptr{Cvoid}, wake_pipe_ptr::Ptr{Cvoid}, C_NULL::Ptr{Cvoid}, wake_ctx_ptr::Ptr{Cvoid})::Cint) == 0
-        @ccall jl_unregister_netpoll()::Cvoid
+    finally
+        for fd in (wake_r, wake_w, data_r, data_w)
+            @ccall close(fd::Cint)::Cint
+        end
     end
 
     # Linux eventfd wake helper coalescing check
     if Sys.islinux()
         efd = @ccall eventfd(0::Cuint, 0o4000::Cint)::Cint # EFD_NONBLOCK
         @test efd >= 0
-        efd_ctx = Ref(NetpollTest.FdWakeCtx(efd, UInt32(0)))
+        efd_ctx = NetpollTest.FdWakeCtx(efd, UInt32(0))
         GC.@preserve efd_ctx begin
-            p = pointer_from_objref(efd_ctx[])
+            p = pointer_from_objref(efd_ctx)
             @ccall jl_netpoll_wake_eventfd(p::Ptr{Cvoid})::Cvoid
             @ccall jl_netpoll_wake_eventfd(p::Ptr{Cvoid})::Cvoid # coalesced
-            @test efd_ctx[].sig == 1
+            @test (@atomic :acquire efd_ctx.sig) == 1
             val = Ref{UInt64}(0)
             @test @ccall(read(efd::Cint, val::Ptr{UInt64}, 8::Csize_t)::Cssize_t) == 8
             @test val[] == 1
@@ -2257,9 +2282,5 @@ end
         @ccall close(efd::Cint)::Cint
     end
 
-    @ccall close(wake_r::Cint)::Cint
-    @ccall close(wake_w::Cint)::Cint
-    @ccall close(data_r::Cint)::Cint
-    @ccall close(data_w::Cint)::Cint
 end
 end

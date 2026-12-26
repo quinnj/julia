@@ -14,6 +14,16 @@ end
     out = Pipe()
     err = Pipe()
     embedded_cmd_path = abspath(ARGS[1])
+    if Sys.isunix()
+        # Native frame lookup returns no frames without the code generator.
+        cmd = addenv(`$embedded_cmd_path --uncaught-error`, "JULIA_LOAD_CODEGEN_LIB" => "0")
+        buf = IOBuffer()
+        proc = run(pipeline(ignorestatus(cmd), stderr=buf))
+        @test proc.exitcode == 1
+        msg = String(take!(buf))
+        @test occursin("uncaught embedding error", msg)
+        @test occursin("unknown function (ip:", msg)
+    end
     p = cd(@__DIR__) do
         run(pipeline(Cmd([embedded_cmd_path]), stdin=devnull, stdout=out, stderr=err), wait=false)
     end

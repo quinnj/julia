@@ -2,6 +2,7 @@
 
 #include <julia.h>
 #include <stdio.h>
+#include <string.h>
 #include <math.h>
 
 JULIA_DEFINE_FAST_TLS // only define this once, in an executable
@@ -38,12 +39,15 @@ jl_value_t *checked_eval_string(const char* code)
     return result;
 }
 
-int main()
+int main(int argc, char **argv)
 {
     // check that setting options works
     jl_options.opt_level = 1;
 
     jl_init();
+
+    if (argc == 2 && !strcmp(argv[1], "--uncaught-error"))
+        jl_error("uncaught embedding error");
 
     {
         // Simple running of Julia code

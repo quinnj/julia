@@ -119,13 +119,22 @@ void jl_wake_libuv(void)
     uv_async_send(&signal_async);
 }
 
-// Called with the IO lock held. Signal handlers may still use the handle after it is closed at exit.
-void jl_init_signal_watchers(uv_async_cb cb)
+// Count watched signals under the IO lock. Keep the loop alive while any
+// signal is watched, but keep the handle itself available to late senders.
+static int n_watched_signals;
+
+void jl_ref_signal_watchers(uv_async_cb cb)
 {
-    if (signal_watch_async.type != UV_ASYNC) {
+    if (signal_watch_async.type != UV_ASYNC)
         uv_async_init(jl_io_loop, &signal_watch_async, cb);
+    if (++n_watched_signals == 1)
+        uv_ref((uv_handle_t*)&signal_watch_async);
+}
+
+void jl_unref_signal_watchers(void)
+{
+    if (--n_watched_signals == 0)
         uv_unref((uv_handle_t*)&signal_watch_async);
-    }
 }
 
 void jl_wake_signal_watchers(void)

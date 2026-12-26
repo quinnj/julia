@@ -839,11 +839,18 @@ end
             end
         end
 
+        # The signal watcher must wake an idle loop even without a timer.
         @testset "exit from the callback" begin
             script = """
+                # The SIGINT listener normally keeps the loop alive. Trimmed programs can lack it.
+                for f in Base.atexit_hooks
+                    if hasproperty(f, :listeners) && hasproperty(f, :cond) && f.cond isa Base.AsyncCondition
+                        Base.uv_unref(f.cond.handle)
+                    end
+                end
                 Base.SignalCondition(_ -> exit(3), Base.SIGTERM; intercept=true)
                 println("ready")
-                sleep(600)
+                wait()
                 """
             errfile = tempname()
             p = open(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script`, stderr=errfile), "r")

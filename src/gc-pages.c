@@ -121,13 +121,6 @@ NOINLINE jl_gc_pagemeta_t *jl_gc_alloc_page(void) JL_NOTSAFEPOINT
         return meta;
     }
 
-    // try to get page from `pool_clean`
-    meta = pop_lf_back(&global_page_pool_clean);
-    if (meta != NULL) {
-        gc_alloc_map_set(meta->data, GC_PAGE_ALLOCATED);
-        goto exit;
-    }
-
     // try to get page from `pool_freed`
     meta = pop_lf_back(&global_page_pool_freed);
     if (meta != NULL) {
@@ -137,6 +130,13 @@ NOINLINE jl_gc_pagemeta_t *jl_gc_alloc_page(void) JL_NOTSAFEPOINT
         // the page was released with `MADV_FREE_REUSABLE` in `jl_gc_free_page`
         madvise(meta->data, GC_PAGE_SZ, MADV_FREE_REUSE);
 #endif
+        goto exit;
+    }
+
+    // try to get page from `pool_clean`
+    meta = pop_lf_back(&global_page_pool_clean);
+    if (meta != NULL) {
+        gc_alloc_map_set(meta->data, GC_PAGE_ALLOCATED);
         goto exit;
     }
 

@@ -31,9 +31,9 @@ Julia's pool allocator stores memory blocks into different global lock-free list
 
 - Try to claim a block from `page_pool_lazily_freed`, which contains blocks that were empty during the last stop-the-world phase, but haven't been madvised by a concurrent scavenger GC thread yet.
 
-- If it failed to claim a block from `page_pool_lazily_freed`, it will try to claim a block from `page_pool_clean`, which contains blocks mapped on a previous block allocation request but never accessed.
+- Otherwise, try `page_pool_freed`. Scavenged pages can still be resident until the operating system reclaims them, so reusing them can avoid increasing the resident set.
 
-- If it failed to claim a block from `page_pool_clean` and from `page_pool_lazily_freed`, it will try to claim a block from `page_pool_freed`, which contains blocks already scavenged by a concurrent scavenger GC thread and whose underlying virtual address can be recycled.
+- If both lists are empty, try `page_pool_clean`, which contains blocks mapped on a previous allocation request but never accessed.
 
 - If it failed in all of the attempts mentioned above, it will map a batch of operating system pages, partition them into memory blocks, claim one block for itself, and insert the remaining blocks into `page_pool_clean`.
 

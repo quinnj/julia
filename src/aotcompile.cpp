@@ -148,7 +148,7 @@ STATISTIC(CreateNativeMethods, "Number of methods compiled for jl_create_native"
 STATISTIC(CreateNativeMax, "Max number of methods compiled at once for jl_create_native");
 STATISTIC(CreateNativeGlobals, "Number of globals compiled for jl_create_native");
 
-static void addComdat(GlobalValue *G, Triple &T)
+static void addComdat(GlobalValue *G, const Triple &T)
 {
     if (T.isOSBinFormatCOFF() && !G->isDeclaration()) {
         // add __declspec(dllexport) to everything marked for export
@@ -543,15 +543,19 @@ static Function *aot_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, 
     return F;
 }
 
-static void generate_cfunc_thunks(jl_codegen_output_t &out) JL_CANSAFEPOINT
+typedef DenseMap<jl_method_instance_t*, jl_code_instance_t*> jl_compiled_mi_t;
+
+static bool is_cfunc_target(jl_code_instance_t *ci) JL_NOTSAFEPOINT
 {
-    DenseMap<jl_method_instance_t*, jl_code_instance_t*> compiled_mi;
-    for (auto &[ci, _] : out.ci_funcs) {
-        jl_method_instance_t *mi = jl_get_ci_mi(ci);
-        if ((ci->owner == jl_nothing || ci->owner == (jl_value_t*)jl_trim_sym) &&
-            jl_atomic_load_relaxed(&ci->max_world) == ~(size_t)0 && ci->def == (jl_value_t*)mi)
-            compiled_mi[mi] = ci;
-    }
+    jl_method_instance_t *mi = jl_get_ci_mi(ci);
+    return (ci->owner == jl_nothing || ci->owner == (jl_value_t*)jl_trim_sym) &&
+        jl_atomic_load_relaxed(&ci->max_world) == ~(size_t)0 && ci->def == (jl_value_t*)mi;
+}
+
+// `get_funcs` returns the code of a CodeInstance in `compiled_mi`, for use in the module of `out`.
+static void generate_cfunc_thunks(jl_codegen_output_t &out, const jl_compiled_mi_t &compiled_mi,
+                                  function_ref<jl_llvm_functions_t(jl_code_instance_t*)> get_funcs) JL_CANSAFEPOINT
+{
     size_t latestworld = jl_atomic_load_acquire(&jl_world_counter);
     for (cfunc_decl_t &cfunc : out.cfuncs) {
         jl_value_t *sigt = cfunc.abi.sigt;
@@ -584,7 +588,7 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out) JL_CANSAFEPOINT
             if (it != compiled_mi.end()) {
                 codeinst = it->second;
                 JL_GC_PROMISE_ROOTED(codeinst);
-                const auto &decls = out.ci_funcs.find(codeinst)->second;
+                jl_llvm_functions_t decls = get_funcs(codeinst);
                 jl_value_t *astrt = codeinst->rettype;
                 if (astrt != (jl_value_t*)jl_bottom_type &&
                     jl_type_intersection(astrt, declrt) == jl_bottom_type) {
@@ -626,6 +630,17 @@ static void generate_cfunc_thunks(jl_codegen_output_t &out) JL_CANSAFEPOINT
         Function *f = codeinst ? aot_abi_converter(out, cfunc.abi, codeinst, func, nullptr, false) : unspec;
         assign_fptr(f);
     }
+}
+
+static void generate_cfunc_thunks(jl_codegen_output_t &out) JL_CANSAFEPOINT
+{
+    jl_compiled_mi_t compiled_mi;
+    for (auto &[ci, _] : out.ci_funcs)
+        if (is_cfunc_target(ci))
+            compiled_mi[jl_get_ci_mi(ci)] = ci;
+    generate_cfunc_thunks(out, compiled_mi, [&out](jl_code_instance_t *ci) {
+        return out.ci_funcs.find(ci)->second;
+    });
 }
 
 // Coverage counters are the module-local globals `newCoverageCounter` in
@@ -1070,7 +1085,7 @@ static void *aot_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef l
     return (void *)data;
 }
 
-static object::Archive::Kind getDefaultForHost(Triple &triple)
+static object::Archive::Kind getDefaultForHost(const Triple &triple)
 {
       if (triple.isOSDarwin())
           return object::Archive::K_DARWIN;
@@ -2267,21 +2282,12 @@ static unsigned compute_image_shard_count(const ModuleInfo &info, unsigned worke
 
 jl_emission_params_t default_emission_params = { 1 };
 
-static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
-                           const char *unopt_bc_fname, const char *obj_fname,
-                           const char *asm_fname, ios_t *z, uint32_t checksum,
-                           const char *unpack_func, jl_emission_params_t *params,
-                           Module &dataM)
+static std::unique_ptr<TargetMachine> create_aot_target_machine(Triple TheTriple)
 {
-    // `data` is deleted when the text outputs finish compiling, well before
-    // the metadata module is built, so take what the coverage table needs now.
-    auto coverage_entries = std::move(data->jl_coverage_entries);
-
     // We don't want to use MCJIT's target machine because
     // it uses the large code model and we may potentially
     // want less optimizations there.
     // make sure to emit the native object format, even if FORCE_ELF was set in codegen
-    Triple TheTriple = data->out->TargetTriple;
     if (TheTriple.isOSWindows()) {
         TheTriple.setObjectFormat(Triple::COFF);
     } else if (TheTriple.isOSDarwin()) {
@@ -2323,6 +2329,21 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             CodeGenOptLevelFor(jl_options.opt_level) // respect the command-line -O flag
             ));
     fixupTM(*SourceTM);
+    return SourceTM;
+}
+
+static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
+                           const char *unopt_bc_fname, const char *obj_fname,
+                           const char *asm_fname, ios_t *z, uint32_t checksum,
+                           const char *unpack_func, jl_emission_params_t *params,
+                           Module &dataM)
+{
+    // `data` is deleted when the text outputs finish compiling, well before
+    // the metadata module is built, so take what the coverage table needs now.
+    auto coverage_entries = std::move(data->jl_coverage_entries);
+
+    auto SourceTM = create_aot_target_machine(data->out->TargetTriple);
+    const Triple &TheTriple = SourceTM->getTargetTriple();
     auto DL = jl_create_datalayout(*SourceTM);
     std::string StackProtectorGuard = dataM.getStackProtectorGuard().str();
     unsigned OverrideStackAlignment = dataM.getOverrideStackAlignment();

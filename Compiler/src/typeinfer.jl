@@ -2212,6 +2212,54 @@ end
 
 const QueueItems = Union{CodeInstance,MethodInstance,SimpleVector}
 
+"""
+    Compiler.NativeCodeStream
+
+Generates native code for an image in the background, while other code is still being inferred.
+See `Streaming image compilation` in `src/aotcompile.cpp`.
+"""
+mutable struct NativeCodeStream
+    ptr::Ptr{Cvoid}
+    pending::Vector{Any} # CodeInstances and their CodeInfos that are not handed over yet
+    pending_size::Int    # number of statements in `pending`
+    const roots::Vector{Any}
+end
+
+# The number of statements to compile together. Larger batches have less overhead, and more
+# calls within the same LLVM module, while smaller ones keep all threads busy until the end.
+const STREAM_BATCH_SIZE = 5000
+
+"""
+    Compiler.native_code_stream(package_image, use_method_roots) -> Union{NativeCodeStream,Nothing}
+
+Start to generate native code for the image requested on the command line. Returns `nothing` if
+the code can only be generated all at once, with [`Compiler.create_native`](@ref).
+"""
+function native_code_stream(package_image::Bool, use_method_roots::Bool)
+    ptr = ccall(:jl_aot_stream_begin, Ptr{Cvoid}, (Cint, Cint), package_image, use_method_roots)
+    ptr == C_NULL && return nothing
+    return NativeCodeStream(ptr, Any[], 0, Any[])
+end
+
+function stream_code!(stream::NativeCodeStream, ci::CodeInstance, src::CodeInfo)
+    push!(stream.pending, ci)
+    push!(stream.pending, src)
+    stream.pending_size += length(src.code)
+    stream.pending_size >= STREAM_BATCH_SIZE && flush_stream!(stream)
+    return nothing
+end
+
+function flush_stream!(stream::NativeCodeStream)
+    isempty(stream.pending) && return nothing
+    batch, temporary_roots = stream.pending, Any[]
+    push!(stream.roots, batch)
+    push!(stream.roots, temporary_roots)
+    stream.pending = Any[]
+    stream.pending_size = 0
+    ccall(:jl_aot_stream_add, Cvoid, (Ptr{Cvoid}, Any, Any), stream.ptr, batch, temporary_roots)
+    return nothing
+end
+
 struct CompilationQueue
     tocompile::Vector{QueueItems}
     inspected::IdSet{QueueItems}
@@ -2650,6 +2698,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
     trim::Bool = false,
     external_linkage::Bool,
     emitted::IdSet{CodeInstance} = IdSet{CodeInstance}(),
+    stream::Union{NativeCodeStream,Nothing} = nothing,
 )
     interp = workqueue.interp
     world = get_inference_world(interp)::UInt
@@ -2728,6 +2777,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                     push!(emitted, callee)
                     push!(codeinfos, callee)
                     push!(codeinfos, src)
+                    stream === nothing || stream_code!(stream, callee, src)
                 end
             end
         else @assert false "unexpected item in queue" end
@@ -2737,7 +2787,8 @@ end
 
 # This is a bridge for the C code calling `jl_typeinf_func()` on set of Method matches
 function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::Bool, external_linkage::Bool;
-                              callbacks::Vector{Any} = Any[])
+                              callbacks::Vector{Any} = Any[],
+                              stream::Union{NativeCodeStream,Nothing} = nothing)
     # During `--trim`, infer against an isolated cache namespace. The owner is re-stamped
     # back to `nothing` at serialization time (see `src/staticdata.c`).
     cache_owner = trim ? :trim : nothing
@@ -2763,7 +2814,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::
 
         append!(workqueue, methods)
         compile!(codeinfos, workqueue; invokelatest_queue, external_linkage,
-                 trim, emitted)
+                 trim, emitted, stream)
     end
 
     callback_cis = IdSet{CodeInstance}()
@@ -2771,14 +2822,14 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::
         # This queue is intentionally aliased, to handle e.g. a `finalizer` calling `Core.finalizer`
         # (it will enqueue into itself and immediately drain)
         compile!(codeinfos, invokelatest_queue; invokelatest_queue, external_linkage,
-                 trim, emitted)
+                 trim, emitted, stream)
 
         # `callbacks` are just another invokelatest target, but they are compiled separately to
         # identify the CIs that are reachable exclusively from `callbacks`
         first_cb = length(codeinfos) + 1
         append!(invokelatest_queue, callbacks)
         compile!(codeinfos, invokelatest_queue; invokelatest_queue, external_linkage,
-                 trim, emitted)
+                 trim, emitted, stream)
 
         for item in codeinfos[first_cb:end]
             item isa CodeInstance || continue

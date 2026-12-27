@@ -144,6 +144,9 @@ JL_DLLEXPORT void jl_jit_link_deferred_stubs_fallback(jl_code_instance_t *ci)
 {
 }
 
+JL_DLLEXPORT void *jl_aot_stream_begin_fallback(int external_linkage, int reuse_method_roots) { return NULL; }
+JL_DLLEXPORT void jl_aot_stream_add_fallback(void *stream, jl_array_t *codeinfos, jl_array_t *temporary_roots) UNAVAILABLE
+JL_DLLEXPORT void *jl_aot_stream_finish_fallback(void *stream, jl_array_t *codeinfos, jl_array_t *temporary_roots) UNAVAILABLE
 JL_DLLEXPORT void *jl_create_native_fallback(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots, jl_array_t *foreign_link_policy) UNAVAILABLE
 JL_DLLEXPORT void *jl_emit_native_fallback(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int _external_linkage) UNAVAILABLE
 

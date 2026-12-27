@@ -348,8 +348,16 @@ public:
         (s << ... << args);
         assert(name.empty() || !isDigit(name.back()));
         unsigned n = counter[name]++;
-        s << n;
+        s << uint64_t(n) * stride + offset;
         return name;
+    }
+
+    // Make the names of up to `n` generators with different `i < n` disjoint.
+    void set_stride(unsigned n, unsigned i) JL_NOTSAFEPOINT
+    {
+        assert(i < n && counter.empty());
+        stride = n;
+        offset = i;
     }
 
     jl_name_counter_t() JL_NOTSAFEPOINT = default;
@@ -358,6 +366,8 @@ public:
 
 private:
     StringMap<unsigned> counter;
+    unsigned stride = 1;
+    unsigned offset = 0;
 };
 
 struct jl_linker_info_t {
@@ -403,6 +413,8 @@ public:
                           StringRef orig_name) JL_NOTSAFEPOINT;
     std::string make_name(StringRef prefix, StringRef orig_name) JL_NOTSAFEPOINT;
     std::string make_name(StringRef orig_name) JL_NOTSAFEPOINT;
+    // Keep the names made here distinct from those of the other modules of an image
+    void set_shard(unsigned max_shards, unsigned shard) JL_NOTSAFEPOINT { names.set_stride(max_shards, shard); }
 
     StringRef get_call_target(jl_code_instance_t *ci, bool specsig, bool always_inline) JL_CANSAFEPOINT;
 

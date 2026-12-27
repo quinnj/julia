@@ -342,7 +342,8 @@ end
 # TODO: take the image kind as an argument instead of reading the `--output-*` options
 generating_package_image() = JLOptions().incremental != 0
 
-function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::Bool)
+function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::Bool,
+                                 stream::Union{NativeCodeStream,Nothing} = nothing)
     isempty(worlds) && throw(ArgumentError("no world to infer the code in"))
     worlds = sort!(copy(worlds)) # oldest first
     latestworld = worlds[end]
@@ -453,7 +454,7 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
     # and the ordered CodeInstances to place in the method caches of
     # the output image.
     codeinfos, ci_order, on_load_callback_cis = typeinf_ext_toplevel(tocompile, worlds, trim, package_image;
-                                                                     callbacks = on_load_callbacks)
+                                                                     callbacks = on_load_callbacks, stream)
     return ImageCode(codeinfos, ci_order, ext_foreign_cis, package_image, on_load_callback_cis)
 
 end
@@ -491,12 +492,13 @@ Collection policy is semi-configurable, although it differs implicitly for pkgim
 sysimages. For a sysimage, `trim` keeps only the code reachable from `entrypoint`s and
 `compile_all` adds every method with a "compileable" signature (see `isa_compileable_sig`)
 """
-function collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::Bool)
+function collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::Bool,
+                                stream::Union{NativeCodeStream,Nothing} = nothing)
     typeinf_world = unsafe_load(cglobal(:jl_typeinf_world, UInt))
     start = ccall(:jl_typeinf_timing_begin, UInt64, ())
     try
         return Base.invoke_in_world(typeinf_world, _collect_and_infer_code, worlds; trim,
-                                    compile_all)
+                                    compile_all, stream)
     finally
         ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start, 0)
     end
@@ -555,6 +557,22 @@ function create_native(code::ImageCode; use_method_roots::Bool = true,
     end
     ptr = ccall(:jl_create_native, Ptr{Cvoid}, (Any, Cint, Cint, Any), code.codeinfos, code.package_image,
                 use_method_roots, links)
+    return NativeCode(ptr, use_method_roots)
+end
+
+"""
+    Compiler.finish_native(stream::NativeCodeStream, code::ImageCode, use_method_roots::Bool) -> NativeCode
+
+Get the native code for `code`, which must consist of what was given to `stream` and `@ccallable`s.
+"""
+function finish_native(stream::NativeCodeStream, code::ImageCode, use_method_roots::Bool)
+    flush_stream!(stream)
+    temporary_roots = Any[]
+    push!(stream.roots, temporary_roots)
+    streamptr = stream.ptr
+    stream.ptr = C_NULL
+    ptr = ccall(:jl_aot_stream_finish, Ptr{Cvoid}, (Ptr{Cvoid}, Any, Any), streamptr,
+                code.codeinfos, temporary_roots)
     return NativeCode(ptr, use_method_roots)
 end
 
@@ -693,6 +711,8 @@ function write_compiler_output()
     # a system image without native code saves its method caches as they are
     preserve_method_caches = !incremental && !emit_native &&
         ccall(:jl_precompile_suppressed, Cint, ()) == 0
+    strip_ir = opts.strip_ir != 0
+    stream = nothing
     code = if preserve_method_caches
         ImageCode()
     elseif ccall(:jl_precompile_suppressed, Cint, ()) != 0
@@ -705,7 +725,8 @@ function write_compiler_output()
         worlds = !incremental && typeinf_world ∉ (0, latest) ?
             UInt[typeinf_world, latest] : UInt[latest]
         try
-            collect_and_infer_code(worlds; trim = false, compile_all)
+            stream = emit_native ? native_code_stream(generating_package_image(), !strip_ir) : nothing
+            collect_and_infer_code(worlds; trim = false, compile_all, stream)
         catch exc
             exc isa CCallableConflict || rethrow()
             # Report the conflict without the backtrace of the compiler
@@ -714,8 +735,11 @@ function write_compiler_output()
         end
     end
 
-    strip_ir = opts.strip_ir != 0
-    native = emit_native ? create_native(code; use_method_roots = !strip_ir) : NativeCode()
+    # Workers retain pointers to the batches and their temporary roots.
+    token = @_gc_preserve_begin stream
+    native = !emit_native ? NativeCode() :
+        stream === nothing ? create_native(code; use_method_roots = !strip_ir) :
+        finish_native(stream, code, !strip_ir)
 
     # Emit a split image (heap in the .ji) if both are requested
     split = ji !== nothing && emit_native
@@ -724,6 +748,7 @@ function write_compiler_output()
                           compress = split && opts.compress_sysimage != 0,
                           preserve_method_caches)
     write_image!(heap, native; ji, o, bc, unopt_bc, asm)
+    @_gc_preserve_end token
 
     enable_finalizers(true)
 

@@ -4,6 +4,10 @@
 #include "platform.h"
 
 // target support
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <llvm/TargetParser/Triple.h>
 #include "llvm/Support/CodeGen.h"
 #include <llvm/ADT/Statistic.h>
@@ -95,7 +99,7 @@ struct JobserverClient {
         return sem != SEM_FAILED;
 #endif
     }
-    bool active() const {
+    bool active() const JL_NOTSAFEPOINT {
 #ifdef _OS_WINDOWS_
         return sem != NULL;
 #else
@@ -103,7 +107,7 @@ struct JobserverClient {
 #endif
     }
     // Acquire up to `want` tokens without blocking; returns the number acquired.
-    unsigned acquire(unsigned want) {
+    unsigned acquire(unsigned want) JL_NOTSAFEPOINT {
         if (!active())
             return 0;
         unsigned got = 0;
@@ -118,7 +122,7 @@ struct JobserverClient {
         }
         return got;
     }
-    void release(unsigned n) {
+    void release(unsigned n) JL_NOTSAFEPOINT {
         if (!active())
             return;
         for (unsigned i = 0; i < n; i++) {
@@ -129,7 +133,7 @@ struct JobserverClient {
 #endif
         }
     }
-    void close() {
+    void close() JL_NOTSAFEPOINT {
         if (!active())
             return;
 #ifdef _OS_WINDOWS_
@@ -148,7 +152,7 @@ STATISTIC(CreateNativeMethods, "Number of methods compiled for jl_create_native"
 STATISTIC(CreateNativeMax, "Max number of methods compiled at once for jl_create_native");
 STATISTIC(CreateNativeGlobals, "Number of globals compiled for jl_create_native");
 
-static void addComdat(GlobalValue *G, const Triple &T)
+static void addComdat(GlobalValue *G, const Triple &T) JL_NOTSAFEPOINT
 {
     if (T.isOSBinFormatCOFF() && !G->isDeclaration()) {
         // add __declspec(dllexport) to everything marked for export
@@ -156,6 +160,8 @@ static void addComdat(GlobalValue *G, const Triple &T)
         G->setDLLStorageClass(GlobalValue::DLLExportStorageClass);
     }
 }
+
+namespace { struct aot_stream_t; }
 
 typedef struct {
     orc::ThreadSafeModule TSM;
@@ -172,6 +178,8 @@ typedef struct {
     // coverage counters emitted into the image: (file, line, flags, symbol),
     // serialized as the `jl_image_coverage` table
     SmallVector<std::tuple<std::string, int32_t, uint32_t, std::string>, 0> jl_coverage_entries;
+    // set if the code is compiled in the background instead of being held in `TSM_ref`
+    std::shared_ptr<aot_stream_t> stream;
 } jl_native_code_desc_t;
 
 extern "C" JL_DLLEXPORT_CODEGEN
@@ -256,6 +264,8 @@ extern "C" JL_DLLEXPORT_CODEGEN void jl_get_llvm_external_fns_impl(void *native_
            *num_elements * sizeof(jl_code_instance_t *));
 }
 
+static bool aot_stream_has_code(const aot_stream_t &stream);
+
 // true if there is no code to put in a native image
 extern "C" JL_DLLEXPORT_CODEGEN int jl_native_code_is_empty_impl(void *native_code)
 {
@@ -263,6 +273,8 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_native_code_is_empty_impl(void *native_co
     if (!desc->jl_fvar_map.empty() || !desc->jl_sysimg_gvars.empty() ||
         !desc->jl_external_to_llvm.empty() || !desc->jl_coverage_entries.empty())
         return 0;
+    if (desc->stream)
+        return !aot_stream_has_code(*desc->stream);
     bool empty = true;
     desc->TSM_ref->withModuleDo([&](Module &M) {
         for (auto &F : M.functions()) {
@@ -341,7 +353,7 @@ static inline SmallVector<T*, 0> consume_gv(Module &M, const char *name, bool al
     return res;
 }
 
-static Constant *get_ptrdiff32(Type *T_size, Constant *ptr, Constant *base)
+static Constant *get_ptrdiff32(Type *T_size, Constant *ptr, Constant *base) JL_NOTSAFEPOINT
 {
     if (ptr->getType()->isPointerTy())
         ptr = ConstantExpr::getPtrToInt(ptr, T_size);
@@ -350,7 +362,7 @@ static Constant *get_ptrdiff32(Type *T_size, Constant *ptr, Constant *base)
 }
 
 static Constant *emit_offset_table(Module &M, Type *T_size, ArrayRef<Constant*> vars,
-                                   StringRef name, StringRef suffix)
+                                   StringRef name, StringRef suffix) JL_NOTSAFEPOINT
 {
     auto T_int32 = Type::getInt32Ty(M.getContext());
     uint32_t nvars = vars.size();
@@ -371,7 +383,7 @@ static Constant *emit_offset_table(Module &M, Type *T_size, ArrayRef<Constant*> 
 }
 
 static void emit_table(Module &mod, ArrayRef<GlobalValue*> vars,
-                       StringRef name, Type *T_psize)
+                       StringRef name, Type *T_psize) JL_NOTSAFEPOINT
 {
     // Emit a global variable with all the variable addresses.
     size_t nvars = vars.size();
@@ -389,7 +401,7 @@ static void emit_table(Module &mod, ArrayRef<GlobalValue*> vars,
     GV->setDSOLocal(true);
 }
 
-static bool is_safe_char(unsigned char c)
+static bool is_safe_char(unsigned char c) JL_NOTSAFEPOINT
 {
     return ('0' <= c && c <= '9') ||
            ('A' <= c && c <= 'Z') ||
@@ -422,7 +434,7 @@ static const char *const common_names[256] = {
 // most are given "friendly" abbreviations
 // the remaining few will print as hex
 // e.g. mangles "llvm.a≠a$a!a##" as "llvmDOT.a≠a$aNOT.aYY.YY."
-static void makeSafeName(GlobalObject &G)
+static void makeSafeName(GlobalObject &G) JL_NOTSAFEPOINT
 {
     StringRef Name = G.getName();
     SmallVector<char, 32> SafeName;
@@ -1099,7 +1111,7 @@ static void reportWriterError(const ErrorInfoBase &E)
     jl_safe_printf("ERROR: failed to emit output file %s\n", err.c_str());
 }
 
-static void injectCRTAlias(Module &M, StringRef name, StringRef alias, FunctionType *FT)
+static void injectCRTAlias(Module &M, StringRef name, StringRef alias, FunctionType *FT) JL_NOTSAFEPOINT
 {
     // Leave an existing `name` alone: it was referenced on purpose, and creating
     // another would give a dead `name.1` instead.
@@ -1569,7 +1581,7 @@ struct ImageTimer {
     TracyCZoneCtx tracy_ctx;
 #endif
 
-    void startTimer() {
+    void startTimer() JL_NOTSAFEPOINT {
         elapsed = jl_hrtime();
 #ifdef USE_TRACY
         // Emit a Tracy zone for this stage. The AOT image shards run on libuv
@@ -1585,7 +1597,7 @@ struct ImageTimer {
 #endif
     }
 
-    void stopTimer() {
+    void stopTimer() JL_NOTSAFEPOINT {
         elapsed = jl_hrtime() - elapsed;
 #ifdef USE_TRACY
         ___tracy_emit_zone_end(tracy_ctx);
@@ -1647,11 +1659,16 @@ struct ShardTimers {
 
 namespace {
 struct AOTOutputs {
+    AOTOutputs() JL_NOTSAFEPOINT = default;
+    AOTOutputs(AOTOutputs &&) JL_NOTSAFEPOINT = default;
+    AOTOutputs &operator=(AOTOutputs &&) JL_NOTSAFEPOINT = default;
+    ~AOTOutputs() JL_NOTSAFEPOINT = default;
+
     SmallVector<char, 0> unopt, opt, obj, asm_;
 };
 }  // anonymous namespace
 
-static void emit_bitcode(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf)
+static void emit_bitcode(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf) JL_NOTSAFEPOINT
 {
     raw_svector_ostream OS(buf);
     PassBuilder PB;
@@ -1661,7 +1678,7 @@ static void emit_bitcode(Module &M, TargetMachine &TM, SmallVectorImpl<char> &bu
     MPM.run(M, AM.MAM);
 }
 
-static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf, bool asm_)
+static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf, bool asm_) JL_NOTSAFEPOINT
 {
     jl_fpctrl_default_scope fpctrl_scope;
     raw_svector_ostream OS(buf);
@@ -1679,8 +1696,8 @@ static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf
 }
 
 // Perform the actual optimization and emission of the output files
-static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimers &timers,
-        bool unopt, bool opt, bool obj, bool asm_) {
+static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimers *timers,
+        bool unopt, bool opt, bool obj, bool asm_) JL_NOTSAFEPOINT {
     assert((unopt || opt || obj || asm_) && "no output requested");
     AOTOutputs out;
     auto TM = std::unique_ptr<TargetMachine>(
@@ -1694,9 +1711,11 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
             SourceTM.getOptLevel()));
     fixupTM(*TM);
     if (unopt) {
-        timers.unopt.startTimer();
+        if (timers)
+            timers->unopt.startTimer();
         emit_bitcode(M, *TM, out.unopt);
-        timers.unopt.stopTimer();
+        if (timers)
+            timers->unopt.stopTimer();
     }
     if (!opt && !obj && !asm_) {
         return out;
@@ -1704,7 +1723,8 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
     assert(!verifyLLVMIR(M));
 
     {
-        timers.optimize.startTimer();
+        if (timers)
+            timers->optimize.startTimer();
 
         auto PMTM = std::unique_ptr<TargetMachine>(
             SourceTM.getTarget().createTargetMachine(
@@ -1787,26 +1807,33 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
                     FunctionType::get(FloatTy, {FloatTy, FloatTy, FloatTy}, false));
 #endif // _OS_WINDOWS_
         }
-        timers.optimize.stopTimer();
+        if (timers)
+            timers->optimize.stopTimer();
     }
 
     if (opt) {
-        timers.opt.startTimer();
+        if (timers)
+            timers->opt.startTimer();
         emit_bitcode(M, *TM, out.opt);
-        timers.opt.stopTimer();
+        if (timers)
+            timers->opt.stopTimer();
     }
 
     if (obj) {
-        timers.obj.startTimer();
+        if (timers)
+            timers->obj.startTimer();
         TimeTraceScope EmitScope("AOT Emit Object", M.getModuleIdentifier());
         emit_native(M, *TM, out.obj, false);
-        timers.obj.stopTimer();
+        if (timers)
+            timers->obj.stopTimer();
     }
 
     if (asm_) {
-        timers.asm_.startTimer();
+        if (timers)
+            timers->asm_.startTimer();
         emit_native(M, *TM, out.asm_, true);
-        timers.asm_.stopTimer();
+        if (timers)
+            timers->asm_.stopTimer();
     }
 
     return out;
@@ -2047,7 +2074,7 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
                 emit_offset_table(M, T_size, gvars, "jl_gvar", "_0"); // module flag "julia.mv.suffix"
                 M.getGlobalVariable("jl_gvar_idxs")->setName("jl_gvar_idxs_0");
             }
-            outputs[0] = add_output_impl(M, TM, timers[0], unopt_out, opt_out, obj_out, asm_out);
+            outputs[0] = add_output_impl(M, TM, &timers[0], unopt_out, opt_out, obj_out, asm_out);
         }
         output_timer.stopTimer();
         // Don't need M anymore
@@ -2143,7 +2170,7 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
                             CU->replaceOperandWith(0, topfile);
                     timers[i].construct.stopTimer();
 
-                    outputs[i] = add_output_impl(*M, TM, timers[i], unopt_out, opt_out, obj_out, asm_out);
+                    outputs[i] = add_output_impl(*M, TM, &timers[i], unopt_out, opt_out, obj_out, asm_out);
                 }
                 // Merge this thread's time trace into the main thread
                 if (jl_is_timing_trace)
@@ -2332,21 +2359,819 @@ static std::unique_ptr<TargetMachine> create_aot_target_machine(Triple TheTriple
     return SourceTM;
 }
 
+// Streaming image compilation
+//
+// The code of an image can be compiled while the rest of it is still being inferred. The
+// compiler hands over batches of inferred code as it finds them (`jl_aot_stream_add`), and a
+// pool of threads turns each batch into a shard of the image: an LLVM module in a context of
+// its own, which is optimized and written to an object as soon as it is emitted.
+//
+// A shard is compiled without knowing what the others define, so it refers to anything it
+// does not define itself through a hidden external symbol, resolved when the objects are
+// linked. `aot_symbols_t` maps each such entity to its symbol. The last shard is the glue
+// (`emit_glue`): once all other code is known, it defines the slots for the values that code
+// refers to, and stubs for the callees that no shard ended up defining.
+//
+// Shards enter their symbols into the table one at a time and in the order they were added
+// (`publish`), so that the image does not depend on how the threads were scheduled.
+
+// Names stay unique as long as there are fewer shards than this.
+constexpr unsigned aot_max_shards = UINT32_MAX;
+
+namespace {
+typedef std::pair<jl_code_instance_t *, std::underlying_type_t<jl_invoke_api_t>> aot_call_t;
+
+struct aot_shard_t {
+    unsigned idx;
+    jl_array_t *codeinfos = nullptr;       // rooted by the owner of the stream
+    jl_array_t *temporary_roots = nullptr; // rooted by the owner of the stream
+    std::unique_ptr<LLVMContext> ctx;
+    std::unique_ptr<Module> mod;
+    std::unique_ptr<jl_codegen_output_t> out; // until published
+    SmallVector<jl_code_instance_t*, 0> cis;  // emitted code, in order
+    SmallVector<Function*, 0> fvars;
+    SmallVector<GlobalVariable*, 0> gvars;
+    SmallVector<size_t, 0> cfunc_flags;
+    unsigned first_fvar = 0;
+    bool emitted = false;
+    AOTOutputs output;
+};
+
+struct aot_symbol_t {
+    std::string name;
+    bool defined = false;
+};
+
+struct aot_cfunc_t {
+    jl_abi_t abi;
+    std::string name;
+    size_t flags;
+};
+
+struct aot_symbols_t {
+    DenseMap<aot_call_t, aot_symbol_t> calls;
+    DenseMap<jl_code_instance_t*, jl_invoke_api_t> compiled;
+    // the slots, in the order of their index in the image
+    DenseMap<void*, unsigned> value_idx;
+    SmallVector<std::pair<void*, std::string>, 0> values;
+    DenseMap<jl_code_instance_t*, unsigned> external_idx;
+    SmallVector<std::pair<jl_code_instance_t*, std::string>, 0> externals;
+    SmallVector<aot_cfunc_t, 0> cfuncs;
+};
+
+struct aot_stream_t {
+    // inputs
+    jl_cgparams_t cgparams;
+    bool external_linkage;
+    int reuse_method_roots;
+    bool unopt_out, opt_out, obj_out, asm_out;
+    size_t world;
+    std::unique_ptr<TargetMachine> TM;
+    std::optional<DataLayout> DL;
+    std::string StackProtectorGuard;
+    unsigned OverrideStackAlignment = 0;
+
+    // Everything below is guarded by `mutex`, except that a shard belongs to the thread that
+    // took it from a queue. No thread may reach a safepoint while it holds the lock.
+    std::mutex mutex;
+    std::condition_variable cond;
+    std::vector<std::unique_ptr<aot_shard_t>> shards;
+    std::deque<aot_shard_t*> to_emit, to_compile;
+    unsigned published = 0;
+    unsigned idle = 0;
+    bool closing = false;       // no more shards will be added
+    bool owner_waiting = false; // the owner's jobserver token can be used by a worker
+    unsigned max_workers;
+    std::vector<uv_thread_t> workers;
+    JobserverClient jobserver;
+    aot_symbols_t symbols;
+    DenseMap<jl_code_instance_t*, jl_code_info_t*> sources; // of the shards added so far
+    unsigned nfvars = 0;
+    bool has_code = false;
+    std::map<jl_code_instance_t*, std::tuple<uint32_t, uint32_t>> fvar_map;
+
+    ~aot_stream_t() { join(); }
+
+    jl_code_info_t *get_source(jl_code_instance_t *ci) JL_CANSAFEPOINT
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (auto src = sources.lookup(ci))
+                return src;
+        }
+        return jl_get_method_ir(ci);
+    }
+
+    void add(jl_array_t *codeinfos, jl_array_t *temporary_roots) JL_NOTSAFEPOINT;
+    void start_module(aot_shard_t &shard);
+    void emit(aot_shard_t &shard) JL_CANSAFEPOINT;
+    void prepare_module(Module &M);
+    void publish(aot_shard_t &shard) JL_NOTSAFEPOINT;
+    void publish_ready() JL_NOTSAFEPOINT;
+    void emit_glue(aot_shard_t &shard, jl_array_t *codeinfos, jl_native_code_desc_t *data) JL_CANSAFEPOINT;
+    void compile(aot_shard_t &shard) JL_NOTSAFEPOINT;
+    void spawn_workers() JL_NOTSAFEPOINT;
+    static void run_worker(void *arg) JL_CANSAFEPOINT_ENTER
+    {
+        jl_adopt_thread();
+        static_cast<aot_stream_t*>(arg)->work();
+    }
+    void work() JL_CANSAFEPOINT;
+    void join() JL_NOTSAFEPOINT;
+};
+} // namespace
+
+static bool aot_stream_has_code(const aot_stream_t &stream) { return stream.has_code; }
+
+static void set_shared_symbol(GlobalValue *G) JL_NOTSAFEPOINT
+{
+    G->setLinkage(GlobalValue::ExternalLinkage);
+    G->setVisibility(GlobalValue::HiddenVisibility);
+    G->setDSOLocal(true);
+}
+
+static void set_symbol_name(GlobalValue *G, StringRef Name) JL_NOTSAFEPOINT
+{
+    G->setName(Name);
+    assert(G->getName() == Name && "name of a shared symbol is already in use");
+}
+
+void aot_stream_t::start_module(aot_shard_t &shard)
+{
+    shard.ctx = std::make_unique<LLVMContext>();
+    shard.ctx->setDiscardValueNames(true);
+    shard.mod = jl_create_llvm_module("text", *shard.ctx, jl_ExecutionEngine->getDataLayout(),
+                                      jl_ExecutionEngine->getTargetTriple());
+    shard.out = std::make_unique<jl_codegen_output_t>(*shard.mod);
+    auto &out = *shard.out;
+    out.params = &cgparams;
+    out.external_linkage = external_linkage;
+    out.temporary_roots = shard.temporary_roots;
+    out.set_shard(aot_max_shards, shard.idx);
+}
+
+// Prepare the module for optimization and give definitions local linkage.
+void aot_stream_t::prepare_module(Module &M)
+{
+    Function *personality = nullptr;
+    Triple TT(M.getTargetTriple());
+    if (TT.isOSWindows() && TT.getArch() == Triple::x86_64) {
+        personality = Function::Create(FunctionType::get(Type::getInt32Ty(M.getContext()), true),
+                                       Function::ExternalLinkage, "__julia_personality", M);
+        personality->setDLLStorageClass(GlobalValue::DLLImportStorageClass);
+    }
+    for (GlobalObject &G : M.global_objects()) {
+        if (G.isDeclaration())
+            continue;
+        G.setLinkage(GlobalValue::InternalLinkage);
+        G.setDSOLocal(true);
+        makeSafeName(G);
+        if (auto F = dyn_cast<Function>(&G))
+            if (personality)
+                F->setPersonalityFn(personality);
+    }
+    M.setDataLayout(*DL);
+    M.setPICLevel(PICLevel::BigPIC);
+    multiversioning_preannotate(M);
+}
+
+// Emit the LLVM IR of a shard. Runs in a GC-unsafe region.
+void aot_stream_t::emit(aot_shard_t &shard)
+{
+    start_module(shard);
+    auto &out = *shard.out;
+    bool safepoint_on_entry = out.safepoint_on_entry;
+    for (size_t i = 0, l = jl_array_nrows(shard.codeinfos); i < l; i += 2) {
+        jl_code_instance_t *ci = (jl_code_instance_t*)jl_array_ptr_ref(shard.codeinfos, i);
+        jl_code_info_t *src = (jl_code_info_t*)jl_array_ptr_ref(shard.codeinfos, i + 1);
+        assert(jl_is_code_instance(ci) && jl_is_code_info(src));
+        if (external_linkage && (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_FROM_IMAGE))
+            continue;
+        if (out.ci_funcs.contains(ci))
+            continue;
+        if (jl_ir_inlining_cost((jl_value_t*)src) < UINT16_MAX)
+            out.safepoint_on_entry = false; // see jl_emit_native_to_output
+        if (jl_atomic_load_relaxed(&ci->invoke) == jl_fptr_const_return_addr)
+            out.ci_funcs[ci] = {JL_INVOKE_CONST};
+        else
+            jl_emit_codeinst(out, ci, src);
+        out.safepoint_on_entry = safepoint_on_entry;
+        if (out.ci_funcs.contains(ci))
+            shard.cis.push_back(ci);
+    }
+    emit_always_inline(out, [this](jl_code_instance_t *ci) JL_CANSAFEPOINT { return get_source(ci); });
+    emit_llvmcall_modules(out);
+
+    // Resolve the calls whose target is known already
+    for (auto &[call, target] : out.call_targets) {
+        auto [ci, api] = call;
+        if (!target.decl->isDeclaration())
+            continue;
+        auto it = out.ci_funcs.find(ci);
+        Function *f;
+        if (it != out.ci_funcs.end()) {
+            f = it->second.specptr;
+            if (it->second.invoke_api != api) {
+                assert(api == JL_INVOKE_SPECSIG);
+                f = emit_specsig_to_fptr1(out, ci, f);
+            }
+        }
+        else if (external_linkage && api == JL_INVOKE_SPECSIG &&
+                 (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_FROM_IMAGE)) {
+            f = emit_pkg_plt_thunk(out, ci, target.decl);
+        }
+        else if (!target.decl->use_empty()) {
+            continue;
+        }
+        else {
+            f = nullptr;
+        }
+        if (f)
+            target.decl->replaceAllUsesWith(f);
+        target.decl->eraseFromParent();
+        target.decl = nullptr;
+    }
+
+    prepare_module(*shard.mod);
+
+    // These are initialized with the code they call, so they have to be defined by the glue.
+    unsigned n = 0;
+    for (cfunc_decl_t &cfunc : out.cfuncs) {
+        auto init = cast<ConstantArray>(cfunc.cfuncdata->getInitializer());
+        auto flags = init->getOperand(7)->stripPointerCasts();
+        size_t flagsval = 0;
+        if (auto CE = dyn_cast<ConstantExpr>(flags))
+            flagsval = cast<ConstantInt>(CE->getOperand(0))->getZExtValue();
+        cfunc.cfuncdata->setInitializer(nullptr);
+        cfunc.cfuncdata->setName("jl_cfuncdata_" + Twine(shard.idx) + "_" + Twine(n++));
+        set_shared_symbol(cfunc.cfuncdata);
+        shard.cfunc_flags.push_back(flagsval);
+    }
+}
+
+// Enter the symbols of a shard into the table
+void aot_stream_t::publish(aot_shard_t &shard)
+{
+    auto &out = *shard.out;
+    shard.first_fvar = nfvars;
+    auto add_fvar = [&](Function *F) JL_NOTSAFEPOINT {
+        shard.fvars.push_back(F);
+        return ++nfvars;
+    };
+    for (jl_code_instance_t *ci : shard.cis) {
+        const jl_llvm_functions_t &funcs = out.ci_funcs.find(ci)->second;
+        if (symbols.compiled.count(ci))
+            continue; // in another shard already, so nothing outside of this one uses it
+        symbols.compiled[ci] = funcs.invoke_api;
+        uint32_t invoke_id, specptr_id = 0;
+        if (funcs.invoke_api == JL_INVOKE_SPECSIG)
+            invoke_id = add_fvar(funcs.invoke);
+        else
+            invoke_id = -funcs.invoke_api;
+        if (funcs.specptr) {
+            specptr_id = add_fvar(funcs.specptr);
+            auto &sym = symbols.calls[{ci, funcs.invoke_api}];
+            if (sym.name.empty())
+                sym.name = funcs.specptr->getName().str();
+            else
+                set_symbol_name(funcs.specptr, sym.name);
+            sym.defined = true;
+            set_shared_symbol(funcs.specptr);
+        }
+        fvar_map[ci] = {invoke_id, specptr_id};
+    }
+    for (auto &[call, target] : out.call_targets) {
+        if (!target.decl || !target.decl->isDeclaration())
+            continue;
+        makeSafeName(*target.decl);
+        auto &sym = symbols.calls[call];
+        if (sym.name.empty())
+            sym.name = target.decl->getName().str();
+        else
+            set_symbol_name(target.decl, sym.name);
+        set_shared_symbol(target.decl);
+    }
+    for (auto &[val, gv] : out.global_targets) {
+        makeSafeName(*gv);
+        auto it = symbols.value_idx.try_emplace(val, symbols.values.size());
+        if (it.second)
+            symbols.values.push_back({val, gv->getName().str()});
+        else
+            set_symbol_name(gv, symbols.values[it.first->second].second);
+        set_shared_symbol(gv);
+    }
+    for (auto &[ci, gv] : out.external_fns) {
+        makeSafeName(*gv);
+        auto it = symbols.external_idx.try_emplace(ci, symbols.externals.size());
+        if (it.second)
+            symbols.externals.push_back({ci, gv->getName().str()});
+        else
+            set_symbol_name(gv, symbols.externals[it.first->second].second);
+        set_shared_symbol(gv);
+    }
+    for (size_t i = 0; i < out.cfuncs.size(); i++) {
+        auto &entry = symbols.cfuncs.emplace_back();
+        entry.abi = out.cfuncs[i].abi;
+        entry.name = out.cfuncs[i].cfuncdata->getName().str();
+        entry.flags = shard.cfunc_flags[i];
+    }
+    shard.out.reset();
+}
+
+// Publish the shards whose turn it is. Requires the lock.
+void aot_stream_t::publish_ready()
+{
+    while (published < shards.size() && shards[published]->emitted) {
+        aot_shard_t &shard = *shards[published];
+        publish(shard);
+        published++;
+        to_compile.push_back(&shard);
+    }
+    cond.notify_all();
+}
+
+// Forward all arguments of `F` to `Target`, which has the same signature.
+static void emit_forwarding_body(Function *F, StringRef Target)
+{
+    Module *M = F->getParent();
+    Function *T = M->getFunction(Target);
+    if (!T) {
+        T = Function::Create(F->getFunctionType(), GlobalValue::ExternalLinkage, Target, M);
+        T->copyAttributesFrom(F);
+    }
+    set_shared_symbol(T);
+    IRBuilder<> B(BasicBlock::Create(M->getContext(), "top", F));
+    SmallVector<Value*, 8> Args;
+    for (auto &Arg : F->args())
+        Args.push_back(&Arg);
+    CallInst *Call = B.CreateCall(T, Args);
+    Call->setCallingConv(F->getCallingConv());
+    Call->setAttributes(F->getAttributes());
+    Call->setTailCallKind(CallInst::TCK_MustTail);
+    if (Call->getType()->isVoidTy())
+        B.CreateRetVoid();
+    else
+        B.CreateRet(Call);
+}
+
+// Define everything the other shards refer to that none of them defines. All of them must be
+// published, and none can be added after this. Runs in a GC-unsafe region.
+void aot_stream_t::emit_glue(aot_shard_t &shard, jl_array_t *codeinfos, jl_native_code_desc_t *data)
+{
+    start_module(shard);
+    auto &out = *shard.out;
+    Module &M = *shard.mod;
+    PointerType *T_ptr = PointerType::getUnqual(M.getContext());
+
+    egal_set method_roots;
+    JL_GC_PUSH2(&method_roots.list, &method_roots.keyset);
+    for (size_t i = 0, l = jl_array_nrows(codeinfos); i < l; i++) {
+        jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
+        if (jl_is_simplevector(item)) {
+            jl_value_t *nameval = jl_svec_len(item) == 2 ? jl_nothing : jl_svecref(item, 2);
+            jl_generate_ccallable(out, nameval, jl_svecref(item, 0), jl_svecref(item, 1));
+        }
+        else {
+            assert(jl_is_code_instance(item));
+            if (reuse_method_roots)
+                record_method_roots(method_roots, jl_get_ci_mi((jl_code_instance_t*)item));
+            ++i;
+        }
+    }
+    emit_llvmcall_modules(out);
+
+    // @cfunction
+    for (auto &cfunc : symbols.cfuncs) {
+        ArrayType *T = ArrayType::get(T_ptr, 8);
+        Constant *Vnull = ConstantPointerNull::get(T_ptr);
+        Constant *flags = ConstantExpr::getIntToPtr(
+            ConstantInt::get(M.getDataLayout().getIntPtrType(M.getContext()), cfunc.flags), T_ptr);
+        auto rt = literal_pointer_val_slot(out, cfunc.abi.rt);
+        auto sigt = literal_pointer_val_slot(out, cfunc.abi.sigt);
+        auto GV = new GlobalVariable(M, T, false, GlobalValue::ExternalLinkage,
+                                     ConstantArray::get(T, {Vnull, Vnull, Vnull, Vnull, Vnull, rt, sigt, flags}),
+                                     cfunc.name);
+        out.cfuncs.push_back({cfunc.abi, GV});
+    }
+    if (!out.cfuncs.empty()) {
+        jl_compiled_mi_t compiled_mi;
+        for (auto &[ci, api] : symbols.compiled)
+            if (is_cfunc_target(ci))
+                compiled_mi[jl_get_ci_mi(ci)] = ci;
+        generate_cfunc_thunks(out, compiled_mi, [&](jl_code_instance_t *ci) {
+            jl_llvm_functions_t funcs = {symbols.compiled.lookup(ci), nullptr, nullptr};
+            auto sym = symbols.calls.find({ci, funcs.invoke_api});
+            if (sym != symbols.calls.end() && sym->second.defined) {
+                // only its address is used, so any type will do
+                funcs.specptr = M.getFunction(sym->second.name);
+                if (!funcs.specptr)
+                    funcs.specptr = Function::Create(FunctionType::get(Type::getVoidTy(M.getContext()), false),
+                                                     GlobalValue::ExternalLinkage, sym->second.name, M);
+                set_shared_symbol(funcs.specptr);
+            }
+            return funcs;
+        });
+    }
+
+    // Callees that were not compiled
+    SmallVector<std::pair<aot_call_t, StringRef>, 0> missing;
+    for (auto &[call, sym] : symbols.calls)
+        if (!sym.defined)
+            missing.push_back({call, sym.name});
+    std::sort(missing.begin(), missing.end(), [](auto &a, auto &b) { return a.second < b.second; });
+    DenseMap<jl_method_instance_t*, SmallVector<jl_code_instance_t*, 1>> by_mi;
+    if (!missing.empty())
+        for (auto &[ci, api] : symbols.compiled)
+            by_mi[jl_get_ci_mi(ci)].push_back(ci);
+    SmallVector<GlobalValue*, 0> defined;
+    for (auto &[call, name] : missing) {
+        auto [ci, api_] = call;
+        jl_invoke_api_t api = (jl_invoke_api_t)api_;
+        JL_GC_PUSH1(&ci);
+        auto it = symbols.compiled.find(ci);
+        if (it == symbols.compiled.end()) {
+            // Prefer an equivalent CodeInstance that we are compiling.
+            for (jl_code_instance_t *other : by_mi.lookup(jl_get_ci_mi(ci))) {
+                if (other != ci && jl_is_ci_equiv(ci, other, 0)) {
+                    it = symbols.compiled.find(other);
+                    break;
+                }
+            }
+        }
+        if (it != symbols.compiled.end() && it->second == JL_INVOKE_CONST)
+            it = symbols.compiled.end();
+        // If that fails, look for an equivalent CodeInstance that we can link to.
+        if (it == symbols.compiled.end() && external_linkage)
+            ci = jl_get_ci_equiv_range(ci);
+        jl_method_instance_t *mi = jl_get_ci_mi(ci);
+        bool is_opaque_closure = jl_is_method(mi->def.value) && mi->def.method->is_for_opaque_closure;
+        jl_returninfo_t info = {};
+        Function *F;
+        if (api == JL_INVOKE_SPECSIG) {
+            info = get_specsig_function(out, &M, nullptr, name, get_ci_abi(ci), ci->rettype, is_opaque_closure);
+            F = cast<Function>(info.decl.getCallee());
+        }
+        else {
+            F = get_or_emit_fptr1(name, &M);
+        }
+        if (it != symbols.compiled.end() && it->second == api) {
+            emit_forwarding_body(F, symbols.calls.find({it->first, api})->second.name);
+        }
+        else if (it == symbols.compiled.end() && external_linkage && api == JL_INVOKE_SPECSIG &&
+                 (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_FROM_IMAGE)) {
+            Function *thunk = emit_pkg_plt_thunk(out, ci, F);
+            F->replaceAllUsesWith(thunk);
+            F->eraseFromParent();
+            F = thunk;
+            F->setName(name);
+        }
+        else {
+            Function *fptr1;
+            if (it != symbols.compiled.end()) {
+                fptr1 = get_or_emit_fptr1(symbols.calls.find({it->first, it->second})->second.name, &M);
+                set_shared_symbol(fptr1);
+            }
+            else {
+                fptr1 = emit_tojlinvoke(ci, StringRef(), out);
+            }
+            if (api == JL_INVOKE_SPECSIG) {
+                emit_specsig_to_fptr1(F, info.cc, info.return_roots, get_ci_abi(ci), ci->rettype,
+                                      is_opaque_closure, out, fptr1);
+            }
+            else {
+                F->replaceAllUsesWith(fptr1);
+                F->eraseFromParent();
+                F = fptr1;
+                F->setName(name);
+            }
+        }
+        defined.push_back(F);
+        JL_GC_POP();
+    }
+
+    prepare_module(M);
+    for (GlobalValue *G : defined)
+        set_shared_symbol(G);
+    for (auto &cfunc : symbols.cfuncs)
+        set_shared_symbol(M.getNamedGlobal(cfunc.name));
+    out.cfuncs.clear();
+    publish(shard);
+    for (auto &F : M)
+        has_code |= !F.isDeclaration();
+
+    DenseSet<jl_value_t*> roots;
+    auto add_roots = [&](jl_array_t *a) {
+        for (size_t i = 0, l = jl_array_nrows(a); i < l; i++)
+            roots.insert(jl_array_ptr_ref(a, i));
+    };
+    add_roots(shard.temporary_roots);
+    for (auto &other : shards)
+        add_roots(other->temporary_roots);
+
+    // The slots
+    auto define_slot = [&](StringRef name) {
+        GlobalVariable *GV = M.getNamedGlobal(name);
+        if (!GV)
+            GV = new GlobalVariable(M, T_ptr, false, GlobalValue::ExternalLinkage, nullptr, name);
+        GV->setInitializer(ConstantPointerNull::get(T_ptr));
+        set_shared_symbol(GV);
+        shard.gvars.push_back(GV);
+        data->jl_sysimg_gvars.push_back(GV);
+    };
+    for (auto &[val, name] : symbols.values) {
+        define_slot(name);
+        jl_value_t *root = (jl_value_t*)val;
+        // see aot_optimize_roots
+        if (roots.count(root) && !jl_is_globally_rooted(root)) {
+            jl_value_t *mroot = reuse_method_roots ? method_roots.get(root) : nullptr;
+            root = mroot ? mroot : jl_as_global_root(root, 1);
+        }
+        data->jl_value_to_llvm.push_back(root);
+    }
+    for (auto &[ci, name] : symbols.externals) {
+        define_slot(name);
+        data->jl_external_to_llvm.push_back(ci);
+    }
+    JL_GC_POP();
+    data->jl_fvar_map = std::move(fvar_map);
+}
+
+// Optimize a published shard and write it to an object. Runs in a GC-safe region.
+void aot_stream_t::compile(aot_shard_t &shard)
+{
+    Module &M = *shard.mod;
+    LLVMContext &Context = M.getContext();
+    std::string idx = std::to_string(shard.idx);
+    std::string suffix = "_" + idx;
+
+    Type *T_size = DL->getIntPtrType(Context);
+    SmallVector<uint32_t, 0> fidxs(shard.fvars.size()), gidxs(shard.gvars.size());
+    std::iota(fidxs.begin(), fidxs.end(), shard.first_fvar);
+    std::iota(gidxs.begin(), gidxs.end(), 0); // only the glue has any
+    auto emit_idxs = [&](ArrayRef<uint32_t> idxs, const Twine &name) JL_NOTSAFEPOINT {
+        auto init = ConstantDataArray::get(Context, idxs);
+        auto GV = new GlobalVariable(M, init->getType(), true, GlobalVariable::ExternalLinkage, init, name);
+        GV->setVisibility(GlobalValue::HiddenVisibility);
+        GV->setDSOLocal(true);
+    };
+    SmallVector<GlobalValue*, 0> fvars(shard.fvars.begin(), shard.fvars.end());
+    SmallVector<Constant*, 0> gvars(shard.gvars.begin(), shard.gvars.end());
+    emit_table(M, fvars, "jl_fvars", PointerType::getUnqual(Context));
+    emit_offset_table(M, T_size, gvars, "jl_gvar", suffix);
+    emit_idxs(fidxs, "jl_fvar_idxs");
+    emit_idxs(gidxs, "jl_gvar_idxs" + suffix);
+    M.addModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(Context, suffix));
+    if (auto GV = M.getGlobalVariable("jl_small_typeof")) {
+        GV->setVisibility(GlobalValue::HiddenVisibility);
+        GV->setDSOLocal(true);
+        GV->setDLLStorageClass(GlobalValue::DLLStorageClassTypes::DefaultStorageClass);
+    }
+    for (auto &GA : M.aliases())
+        addComdat(&GA, TM->getTargetTriple());
+    // ld64 needs a different name for each object file, see add_output
+    DIFile *topfile = DIFile::get(Context, "julia#" + idx, ".");
+    if (auto CUs = M.getNamedMetadata("llvm.dbg.cu"))
+        for (auto CU : CUs->operands())
+            CU->replaceOperandWith(0, topfile);
+
+    shard.output = add_output_impl(M, *TM, nullptr, unopt_out, opt_out, obj_out, asm_out);
+    shard.fvars.clear();
+    shard.gvars.clear();
+    shard.mod.reset();
+    shard.ctx.reset();
+}
+
+// The body of a worker thread
+void aot_stream_t::work()
+{
+    jl_task_t *ct = jl_get_current_task();
+    ct->world_age = world;
+    jl_scheduler_ignore_thread();
+    int8_t gc_state = jl_gc_safe_enter(ct->ptls);
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (true) {
+            if (to_emit.empty() && to_compile.empty()) {
+                if (closing && published == shards.size())
+                    break;
+                idle++;
+                cond.wait(lock);
+                idle--;
+                continue;
+            }
+            bool owner_token = false;
+            if (jobserver.active()) {
+                if (owner_waiting) {
+                    owner_waiting = false;
+                    owner_token = true;
+                }
+                else if (!jobserver.acquire(1)) {
+                    cond.wait_for(lock, std::chrono::milliseconds(20));
+                    continue;
+                }
+            }
+            if (!to_emit.empty()) {
+                aot_shard_t *shard = to_emit.front();
+                to_emit.pop_front();
+                lock.unlock();
+                jl_gc_safe_leave(ct->ptls, gc_state);
+                emit(*shard);
+                gc_state = jl_gc_safe_enter(ct->ptls);
+                lock.lock();
+                shard->emitted = true;
+                publish_ready();
+            }
+            else {
+                aot_shard_t *shard = to_compile.front();
+                to_compile.pop_front();
+                lock.unlock();
+                compile(*shard);
+                lock.lock();
+            }
+            if (owner_token)
+                owner_waiting = true;
+            else if (jobserver.active())
+                jobserver.release(1);
+            cond.notify_all();
+        }
+        cond.notify_all();
+    }
+    // the thread exits in the state it was adopted in
+    jl_gc_safe_leave(ct->ptls, gc_state);
+    jl_scheduler_unignore_thread();
+}
+
+// Make sure that there is a thread for each task, up to the limit. Requires the lock.
+void aot_stream_t::spawn_workers()
+{
+    size_t tasks = to_emit.size() + to_compile.size();
+    while (workers.size() < max_workers && idle < tasks) {
+        tasks--;
+        workers.emplace_back();
+        uv_thread_create(&workers.back(), run_worker, this);
+    }
+}
+
+void aot_stream_t::add(jl_array_t *codeinfos, jl_array_t *temporary_roots)
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    auto shard = std::make_unique<aot_shard_t>();
+    shard->idx = shards.size();
+    assert(shard->idx + 1 < aot_max_shards);
+    shard->codeinfos = codeinfos;
+    shard->temporary_roots = temporary_roots;
+    for (size_t i = 0, l = jl_array_nrows(codeinfos); i < l; i += 2)
+        sources[(jl_code_instance_t*)jl_array_ptr_ref(codeinfos, i)] =
+            (jl_code_info_t*)jl_array_ptr_ref(codeinfos, i + 1);
+    to_emit.push_back(shard.get());
+    shards.push_back(std::move(shard));
+    spawn_workers();
+    cond.notify_one();
+}
+
+// Wait for all code to be compiled
+void aot_stream_t::join()
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        closing = true;
+        owner_waiting = true;
+        max_workers++;
+        spawn_workers();
+        cond.notify_all();
+    }
+    for (auto &worker : workers)
+        uv_thread_join(&worker);
+    workers.clear();
+    jobserver.close();
+}
+
+// Start compiling code for an image in the background. Returns NULL if that is not supported for
+// the image requested by the command line options, which then needs `jl_create_native`.
+extern "C" JL_DLLEXPORT_CODEGEN
+void *jl_aot_stream_begin_impl(int external_linkage, int reuse_method_roots)
+{
+    if (const char *env = getenv("JULIA_IMAGE_STREAM"))
+        if (!strcmp(env, "0"))
+            return nullptr;
+    if (!jl_options.outputo && !jl_options.outputbc && !jl_options.outputunoptbc && !jl_options.outputasm)
+        return nullptr;
+    if (jl_is_timing_passes || jl_is_timing_trace || jl_image_coverage_config() != 0 ||
+        jl_options.target_sanitize_memory || jl_options.target_sanitize_thread || jl_options.target_sanitize_address)
+        return nullptr;
+    unsigned workers = compute_image_thread_count();
+    if (workers < 2)
+        return nullptr;
+    // Cloning functions for other targets needs to know all their callers.
+    jl_clone_targets_t targets = jl_get_llvm_clone_targets(jl_options.cpu_target);
+    bool multi = targets.nspecs > 1;
+    jl_free_clone_targets(&targets);
+    if (multi)
+        return nullptr;
+
+    auto stream = new std::shared_ptr<aot_stream_t>(new aot_stream_t());
+    aot_stream_t &S = **stream;
+    S.cgparams = jl_default_cgparams;
+    S.cgparams.sanitize_memory = S.cgparams.sanitize_memory_origins = 0;
+    S.cgparams.sanitize_thread = S.cgparams.sanitize_address = 0;
+    S.external_linkage = external_linkage;
+    S.reuse_method_roots = reuse_method_roots;
+    S.obj_out = jl_options.outputo;
+    S.opt_out = jl_options.outputbc;
+    S.unopt_out = jl_options.outputunoptbc;
+    S.asm_out = jl_options.outputasm;
+    S.world = jl_current_task->world_age;
+    S.max_workers = workers;
+    S.TM = create_aot_target_machine(jl_ExecutionEngine->getTargetTriple());
+    S.DL.emplace(jl_create_datalayout(*S.TM));
+    S.jobserver.open();
+    {
+        LLVMContext ctx;
+        auto M = jl_create_llvm_module("text", ctx, *S.DL, jl_ExecutionEngine->getTargetTriple());
+        S.StackProtectorGuard = M->getStackProtectorGuard().str();
+        S.OverrideStackAlignment = M->getOverrideStackAlignment();
+    }
+    return stream;
+}
+
+// Compile a batch of code: CodeInstances, each followed by its CodeInfo. The caller must root
+// both arrays until the image is serialized; `temporary_roots` is an empty `Vector{Any}` for
+// the values the code refers to.
+extern "C" JL_DLLEXPORT_CODEGEN
+void jl_aot_stream_add_impl(void *stream, jl_array_t *codeinfos, jl_array_t *temporary_roots)
+{
+    (*(std::shared_ptr<aot_stream_t>*)stream)->add(codeinfos, temporary_roots);
+}
+
+// Finish generating the code of `stream`, and free it. `codeinfos` lists all code of the image, as
+// for `jl_create_native`: everything added to the stream, and the `@ccallable`s. The result can be
+// used like that of `jl_create_native`, but its code is still being compiled.
+extern "C" JL_DLLEXPORT_CODEGEN
+void *jl_aot_stream_finish_impl(void *stream, jl_array_t *codeinfos, jl_array_t *temporary_roots)
+{
+    auto data = new jl_native_code_desc_t;
+    auto streamp = (std::shared_ptr<aot_stream_t>*)stream;
+    data->stream = std::move(*streamp);
+    delete streamp;
+    data->TSM_ref = &data->TSM;
+    aot_stream_t &S = *data->stream;
+    jl_ptls_t ptls = jl_current_task->ptls;
+
+    // Help emitting, then wait for the others
+    int8_t gc_state = jl_gc_safe_enter(ptls);
+    {
+        std::unique_lock<std::mutex> lock(S.mutex);
+        while (S.published < S.shards.size()) {
+            if (S.to_emit.empty()) {
+                S.cond.wait(lock);
+                continue;
+            }
+            aot_shard_t *shard = S.to_emit.front();
+            S.to_emit.pop_front();
+            lock.unlock();
+            jl_gc_safe_leave(ptls, gc_state);
+            S.emit(*shard);
+            gc_state = jl_gc_safe_enter(ptls);
+            lock.lock();
+            shard->emitted = true;
+            S.publish_ready();
+        }
+    }
+    jl_gc_safe_leave(ptls, gc_state);
+
+    auto glue = std::make_unique<aot_shard_t>();
+    glue->idx = S.shards.size();
+    glue->temporary_roots = temporary_roots;
+    S.emit_glue(*glue, codeinfos, data);
+    {
+        std::lock_guard<std::mutex> lock(S.mutex);
+        S.to_compile.push_back(glue.get());
+        glue->emitted = true;
+        S.shards.push_back(std::move(glue));
+        S.published++;
+        S.spawn_workers();
+        S.cond.notify_one();
+    }
+    return data;
+}
+
 static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
                            const char *unopt_bc_fname, const char *obj_fname,
                            const char *asm_fname, ios_t *z, uint32_t checksum,
                            const char *unpack_func, jl_emission_params_t *params,
-                           Module &dataM)
+                           Module *dataMp)
 {
+    // `data` may be deleted below
+    std::shared_ptr<aot_stream_t> stream = data->stream;
     // `data` is deleted when the text outputs finish compiling, well before
     // the metadata module is built, so take what the coverage table needs now.
     auto coverage_entries = std::move(data->jl_coverage_entries);
 
-    auto SourceTM = create_aot_target_machine(data->out->TargetTriple);
+    std::unique_ptr<TargetMachine> SourceTM = create_aot_target_machine(data->out ? data->out->TargetTriple : jl_ExecutionEngine->getTargetTriple());
     const Triple &TheTriple = SourceTM->getTargetTriple();
     auto DL = jl_create_datalayout(*SourceTM);
-    std::string StackProtectorGuard = dataM.getStackProtectorGuard().str();
-    unsigned OverrideStackAlignment = dataM.getOverrideStackAlignment();
+    std::string StackProtectorGuard = stream ? stream->StackProtectorGuard : dataMp->getStackProtectorGuard().str();
+    unsigned OverrideStackAlignment = stream ? stream->OverrideStackAlignment : dataMp->getOverrideStackAlignment();
 
     auto compile = [&](Module &M, StringRef name, unsigned shards, unsigned workers, JobserverClient *jobserver, auto module_released) {
         return add_output(M, *SourceTM, name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname, jobserver, module_released);
@@ -2410,114 +3235,129 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     unsigned nfvars = 0;
     unsigned ngvars = 0;
 
-    // Coordinate AOT codegen parallelism with other precompile workers via the
-    // precompile jobserver (JuliaLang/julia#58591). When active, add_output sizes
-    // its thread pool elastically against the shared token budget.
-    JobserverClient jobserver;
-    jobserver.open();
-    JobserverClient *text_jobserver = nullptr;
+    if (stream) {
+        if ((unopt_bc_fname && !stream->unopt_out) || (bc_fname && !stream->opt_out) ||
+            (obj_fname && !stream->obj_out) || (asm_fname && !stream->asm_out))
+            jl_error("an output file was not requested when the native code was generated");
+        nfvars = stream->nfvars;
+        ngvars = data->jl_sysimg_gvars.size();
+        stream->join();
+        shards = stream->shards.size();
+        for (auto &shard : stream->shards)
+            data_outputs.push_back(std::move(shard->output));
+        delete data;
+    }
+    else {
+        Module &dataM = *dataMp;
+        // Coordinate AOT codegen parallelism with other precompile workers via the
+        // precompile jobserver (JuliaLang/julia#58591). When active, add_output sizes
+        // its thread pool elastically against the shared token budget.
+        JobserverClient jobserver;
+        jobserver.open();
+        JobserverClient *text_jobserver = nullptr;
 
-    // Reset the target triple to make sure it matches the new target machine
+        // Reset the target triple to make sure it matches the new target machine
 
-    {
-        JL_TIMING(NATIVE_AOT, NATIVE_Setup);
-        dataM.setDataLayout(DL);
-        dataM.setPICLevel(PICLevel::BigPIC);
-        auto &Context = data->out->get_context();
+        {
+            JL_TIMING(NATIVE_AOT, NATIVE_Setup);
+            dataM.setDataLayout(DL);
+            dataM.setPICLevel(PICLevel::BigPIC);
+            auto &Context = data->out->get_context();
 
-        Type *T_psize = PointerType::getUnqual(Context);
+            Type *T_psize = PointerType::getUnqual(Context);
 
-        // This should really be in jl_create_native, but we haven't
-        // yet set the target triple binary format correctly at that
-        // point. This should be resolved when we start JITting for
-        // COFF when we switch over to JITLink.
-        for (auto &GA : dataM.aliases()) {
-            // Global aliases are only used for ccallable things, so we should
-            // mark them as dllexport
-            addComdat(&GA, TheTriple);
-        }
+            // This should really be in jl_create_native, but we haven't
+            // yet set the target triple binary format correctly at that
+            // point. This should be resolved when we start JITting for
+            // COFF when we switch over to JITLink.
+            for (auto &GA : dataM.aliases()) {
+                // Global aliases are only used for ccallable things, so we should
+                // mark them as dllexport
+                addComdat(&GA, TheTriple);
+            }
 
-        // add metadata information
-        if (imaging_mode) {
-            multiversioning_preannotate(dataM);
-            {
-                DenseSet<GlobalValue *> fvars(data->jl_sysimg_fvars.begin(), data->jl_sysimg_fvars.end());
-                for (auto &F : dataM) {
-                    if (F.hasFnAttribute("julia.mv.reloc") || F.hasFnAttribute("julia.mv.fvar")) {
-                        if (fvars.insert(&F).second) {
-                            data->jl_sysimg_fvars.push_back(&F);
+            // add metadata information
+            if (imaging_mode) {
+                multiversioning_preannotate(dataM);
+                {
+                    DenseSet<GlobalValue *> fvars(data->jl_sysimg_fvars.begin(), data->jl_sysimg_fvars.end());
+                    for (auto &F : dataM) {
+                        if (F.hasFnAttribute("julia.mv.reloc") || F.hasFnAttribute("julia.mv.fvar")) {
+                            if (fvars.insert(&F).second) {
+                                data->jl_sysimg_fvars.push_back(&F);
+                            }
                         }
                     }
                 }
+
+                ModuleInfo module_info = compute_module_info(dataM);
+                LLVM_DEBUG(dbgs()
+                    << "Dumping module with stats:\n"
+                    << "    globals: " << module_info.globals << "\n"
+                    << "    functions: " << module_info.funcs << "\n"
+                    << "    basic blocks: " << module_info.bbs << "\n"
+                    << "    instructions: " << module_info.insts << "\n"
+                    << "    clones: " << module_info.clones << "\n"
+                    << "    weight: " << module_info.weight << "\n"
+                );
+                workers = compute_image_thread_count();
+                shards = compute_image_shard_count(module_info, workers);
+                workers = std::min(workers, shards);
+                if (jobserver.active() && workers > 1) {
+                    // `shards` is the partition count and `workers` the concurrency
+                    // ceiling; add_output rations the actual pool size from the
+                    // shared token budget, growing it as sibling workers finish.
+                    text_jobserver = &jobserver;
+                }
+                LLVM_DEBUG(dbgs() << "Using " << shards << " shards and up to " << workers << " threads to emit aot image\n");
+                nfvars = data->jl_sysimg_fvars.size();
+                ngvars = data->jl_sysimg_gvars.size();
+                emit_table(dataM, data->jl_sysimg_gvars, "jl_gvars", T_psize);
+                emit_table(dataM, data->jl_sysimg_fvars, "jl_fvars", T_psize);
+                SmallVector<uint32_t, 0> idxs;
+                idxs.resize(data->jl_sysimg_gvars.size());
+                std::iota(idxs.begin(), idxs.end(), 0);
+                auto gidxs = ConstantDataArray::get(Context, idxs);
+                auto gidxs_var = new GlobalVariable(dataM, gidxs->getType(), true,
+                                                    GlobalVariable::ExternalLinkage,
+                                                    gidxs, "jl_gvar_idxs");
+                gidxs_var->setVisibility(GlobalValue::HiddenVisibility);
+                gidxs_var->setDSOLocal(true);
+                idxs.clear();
+                idxs.resize(data->jl_sysimg_fvars.size());
+                std::iota(idxs.begin(), idxs.end(), 0);
+                auto fidxs = ConstantDataArray::get(Context, idxs);
+                auto fidxs_var = new GlobalVariable(dataM, fidxs->getType(), true,
+                                                    GlobalVariable::ExternalLinkage,
+                                                    fidxs, "jl_fvar_idxs");
+                fidxs_var->setVisibility(GlobalValue::HiddenVisibility);
+                fidxs_var->setDSOLocal(true);
+                dataM.addModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(Context, "_0"));
+
+                // let the compiler know we are going to internalize a copy of this,
+                // if it has a current usage with ExternalLinkage
+                auto jl_small_typeof_copy = dataM.getGlobalVariable("jl_small_typeof");
+                if (jl_small_typeof_copy) {
+                    jl_small_typeof_copy->setVisibility(GlobalValue::HiddenVisibility);
+                    jl_small_typeof_copy->setDSOLocal(true);
+                    jl_small_typeof_copy->setDLLStorageClass(GlobalValue::DLLStorageClassTypes::DefaultStorageClass);
+                }
             }
 
-            ModuleInfo module_info = compute_module_info(dataM);
-            LLVM_DEBUG(dbgs()
-                << "Dumping module with stats:\n"
-                << "    globals: " << module_info.globals << "\n"
-                << "    functions: " << module_info.funcs << "\n"
-                << "    basic blocks: " << module_info.bbs << "\n"
-                << "    instructions: " << module_info.insts << "\n"
-                << "    clones: " << module_info.clones << "\n"
-                << "    weight: " << module_info.weight << "\n"
-            );
-            workers = compute_image_thread_count();
-            shards = compute_image_shard_count(module_info, workers);
-            workers = std::min(workers, shards);
-            if (jobserver.active() && workers > 1) {
-                // `shards` is the partition count and `workers` the concurrency
-                // ceiling; add_output rations the actual pool size from the
-                // shared token budget, growing it as sibling workers finish.
-                text_jobserver = &jobserver;
-            }
-            LLVM_DEBUG(dbgs() << "Using " << shards << " shards and up to " << workers << " threads to emit aot image\n");
-            nfvars = data->jl_sysimg_fvars.size();
-            ngvars = data->jl_sysimg_gvars.size();
-            emit_table(dataM, data->jl_sysimg_gvars, "jl_gvars", T_psize);
-            emit_table(dataM, data->jl_sysimg_fvars, "jl_fvars", T_psize);
-            SmallVector<uint32_t, 0> idxs;
-            idxs.resize(data->jl_sysimg_gvars.size());
-            std::iota(idxs.begin(), idxs.end(), 0);
-            auto gidxs = ConstantDataArray::get(Context, idxs);
-            auto gidxs_var = new GlobalVariable(dataM, gidxs->getType(), true,
-                                                GlobalVariable::ExternalLinkage,
-                                                gidxs, "jl_gvar_idxs");
-            gidxs_var->setVisibility(GlobalValue::HiddenVisibility);
-            gidxs_var->setDSOLocal(true);
-            idxs.clear();
-            idxs.resize(data->jl_sysimg_fvars.size());
-            std::iota(idxs.begin(), idxs.end(), 0);
-            auto fidxs = ConstantDataArray::get(Context, idxs);
-            auto fidxs_var = new GlobalVariable(dataM, fidxs->getType(), true,
-                                                GlobalVariable::ExternalLinkage,
-                                                fidxs, "jl_fvar_idxs");
-            fidxs_var->setVisibility(GlobalValue::HiddenVisibility);
-            fidxs_var->setDSOLocal(true);
-            dataM.addModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(Context, "_0"));
+        };
 
-            // let the compiler know we are going to internalize a copy of this,
-            // if it has a current usage with ExternalLinkage
-            auto jl_small_typeof_copy = dataM.getGlobalVariable("jl_small_typeof");
-            if (jl_small_typeof_copy) {
-                jl_small_typeof_copy->setVisibility(GlobalValue::HiddenVisibility);
-                jl_small_typeof_copy->setDSOLocal(true);
-                jl_small_typeof_copy->setDLLStorageClass(GlobalValue::DLLStorageClassTypes::DefaultStorageClass);
-            }
+        {
+            data_outputs = compile(dataM, "text", shards, workers, text_jobserver, [data](Module &) {
+                // Delete data when add_output thinks it's done with it
+                // Saves memory for use when multithreading
+                delete data;
+            });
         }
 
-    };
-
-    {
-        data_outputs = compile(dataM, "text", shards, workers, text_jobserver, [data](Module &) {
-            // Delete data when add_output thinks it's done with it
-            // Saves memory for use when multithreading
-            delete data;
-        });
+        // All imaging tokens were returned to the shared pool as add_output's
+        // worker threads ran out of work.
+        jobserver.close();
     }
-
-    // All imaging tokens were returned to the shared pool as add_output's
-    // worker threads ran out of work.
-    jobserver.close();
 
     if (params->emit_metadata) {
         JL_TIMING(NATIVE_AOT, NATIVE_Metadata);
@@ -2698,14 +3538,14 @@ jl_dump_native_impl(void *native_code, const char *bc_fname, const char *unopt_b
 
     // We can destroy the LLVM context earlier if we own ThreadSafeModule and
     // ThreadSafeContext.
-    if (data->TSM_ref == &data->TSM) {
+    if (data->stream || data->TSM_ref == &data->TSM) {
         jl_dump_native_locked(data, bc_fname, unopt_bc_fname, obj_fname, asm_fname, z,
-                              checksum, unpack_func, params, *data->TSM.getModuleUnlocked());
+                              checksum, unpack_func, params, data->TSM.getModuleUnlocked());
     }
     else {
         data->TSM_ref->withModuleDo([&](Module &dataM) {
             jl_dump_native_locked(data, bc_fname, unopt_bc_fname, obj_fname, asm_fname, z,
-                                  checksum, unpack_func, params, dataM);
+                                  checksum, unpack_func, params, &dataM);
         });
     }
 }

@@ -723,6 +723,27 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
     }
 }
 
+// Declare that the current thread will not run any Julia tasks, so that `jl_task_wait_empty` does
+// not wait for it. Must be undone with `jl_scheduler_unignore_thread` before the thread exits.
+void jl_scheduler_ignore_thread(void)
+{
+    int wasrunning = jl_atomic_fetch_add_relaxed(&n_threads_running, -1);
+    assert(wasrunning > 0);
+    if (wasrunning == 1) {
+        // The first thread went to sleep while this one was being counted, so make sure that it
+        // checks wait_empty again
+        jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[0];
+        uv_mutex_lock(&ptls2->sleep_lock);
+        uv_cond_signal(&ptls2->wake_signal);
+        uv_mutex_unlock(&ptls2->sleep_lock);
+    }
+}
+
+void jl_scheduler_unignore_thread(void)
+{
+    jl_atomic_fetch_add_relaxed(&n_threads_running, 1);
+}
+
 void scheduler_delete_thread(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
     int notsleeping = jl_atomic_exchange_relaxed(&ptls->sleep_check_state, sleeping_like_the_dead) == not_sleeping;

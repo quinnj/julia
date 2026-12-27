@@ -2882,8 +2882,12 @@ ios_t *jl_prepare_system_image(jl_array_t *worklist, const jl_image_options_t *o
 uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t *worklist, const jl_image_options_t *opts, ios_t *f, jl_array_t *mod_array, jl_array_t *module_init_order, jl_array_t *ext_foreign_cis) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_scheduler_ignore_thread(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_scheduler_unignore_thread(void) JL_NOTSAFEPOINT;
-JL_DLLIMPORT void *jl_aot_stream_begin(int external_linkage, int reuse_method_roots);
+JL_DLLIMPORT void *jl_aot_stream_begin(int external_linkage, int reuse_method_roots) JL_CANSAFEPOINT;
 JL_DLLIMPORT void jl_aot_stream_add(void *stream, jl_array_t *codeinfos, jl_array_t *temporary_roots) JL_NOTSAFEPOINT;
+JL_DLLIMPORT jl_value_t *jl_aot_stream_source(void *stream, jl_code_instance_t *ci) JL_NOTSAFEPOINT;
+JL_DLLIMPORT void jl_aot_workload_add(jl_code_instance_t *ci, jl_code_info_t *src, int jitted) JL_CANSAFEPOINT;
+JL_DLLIMPORT void jl_aot_workload_flush(void) JL_CANSAFEPOINT;
+JL_DLLIMPORT void jl_aot_workload_cancel(void) JL_CANSAFEPOINT;
 JL_DLLIMPORT void *jl_aot_stream_finish(void *stream, jl_array_t *codeinfos, jl_array_t *temporary_roots) JL_CANSAFEPOINT;
 JL_DLLIMPORT void *jl_create_native(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots,
                                     jl_array_t *foreign_link_policy) JL_CANSAFEPOINT;

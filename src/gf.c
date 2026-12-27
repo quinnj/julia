@@ -559,6 +559,7 @@ jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_
     // end the deferral region, now that the compiler state is consistent
     // again; keep `ci` rooted across the safepoint
     fargs[0] = (jl_value_t*)ci;
+    jl_aot_workload_flush();
     JL_SIGATOMIC_END();
     JL_GC_POP();
 #endif
@@ -4309,6 +4310,9 @@ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *src
     jl_emit_codeinsts_to_jit((jl_code_instance_t **)jl_array_ptr_data(codeinsts),
                              (jl_code_info_t **)jl_array_ptr_data(srcs),
                              ncodeinsts);
+    for (size_t i = 0; i < ncodeinsts; i++)
+        jl_aot_workload_add((jl_code_instance_t*)jl_array_ptr_ref(codeinsts, i),
+                            (jl_code_info_t*)jl_array_ptr_ref(srcs, i), 1);
     // since the user just injected new code for mi,
     // drop any currently unspecialized caches for mi,
     // this ensures they can be recomputed on the next dispatch

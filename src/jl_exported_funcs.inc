@@ -560,6 +560,10 @@
     YY(jl_aot_stream_begin) \
     YY(jl_aot_stream_add) \
     YY(jl_aot_stream_finish) \
+    YY(jl_aot_stream_source) \
+    YY(jl_aot_workload_add) \
+    YY(jl_aot_workload_flush) \
+    YY(jl_aot_workload_cancel) \
     YY(jl_dump_compiles) \
     YY(jl_dump_emitted_mi_name) \
     YY(jl_set_debuginfo_source_paths) \

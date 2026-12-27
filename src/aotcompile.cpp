@@ -2374,6 +2374,11 @@ static std::unique_ptr<TargetMachine> create_aot_target_machine(Triple TheTriple
 //
 // Shards enter their symbols into the table one at a time and in the order they were added
 // (`publish`), so that the image does not depend on how the threads were scheduled.
+//
+// For a package image, this starts while the package is still being loaded: most of what is
+// inferred then becomes part of the image (`jl_aot_workload_add`). Some of it does not, for
+// instance because it is invalidated later. That code stays in the shards, but the glue finds
+// out what the image can reach (`mark_live`), and drops everything only the rest refers to.
 
 // Names stay unique as long as there are fewer shards than this.
 constexpr unsigned aot_max_shards = UINT32_MAX;
@@ -2381,8 +2386,20 @@ constexpr unsigned aot_max_shards = UINT32_MAX;
 namespace {
 typedef std::pair<jl_code_instance_t *, std::underlying_type_t<jl_invoke_api_t>> aot_call_t;
 
+// The CodeInstance during whose emission a function was created. Forgets functions that are erased.
+struct aot_owners_config : ValueMapConfig<Function*> { enum { FollowRAUW = false }; };
+typedef ValueMap<Function*, jl_code_instance_t*, aot_owners_config> aot_owners_t;
+
+// What the code of a CodeInstance refers to. Things used by code that does not belong to a
+// single CodeInstance are recorded for NULL.
+struct aot_uses_t {
+    SmallVector<aot_call_t, 4> calls;
+    SmallVector<void*, 4> values;
+};
+
 struct aot_shard_t {
     unsigned idx;
+    size_t world = 0;                      // the world to emit in
     jl_array_t *codeinfos = nullptr;       // rooted by the owner of the stream
     jl_array_t *temporary_roots = nullptr; // rooted by the owner of the stream
     std::unique_ptr<LLVMContext> ctx;
@@ -2392,6 +2409,7 @@ struct aot_shard_t {
     SmallVector<Function*, 0> fvars;
     SmallVector<GlobalVariable*, 0> gvars;
     SmallVector<size_t, 0> cfunc_flags;
+    DenseMap<jl_code_instance_t*, aot_uses_t> uses;
     unsigned first_fvar = 0;
     bool emitted = false;
     AOTOutputs output;
@@ -2417,6 +2435,7 @@ struct aot_symbols_t {
     DenseMap<jl_code_instance_t*, unsigned> external_idx;
     SmallVector<std::pair<jl_code_instance_t*, std::string>, 0> externals;
     SmallVector<aot_cfunc_t, 0> cfuncs;
+    DenseMap<jl_code_instance_t*, aot_uses_t> uses;
 };
 
 struct aot_stream_t {
@@ -2425,7 +2444,6 @@ struct aot_stream_t {
     bool external_linkage;
     int reuse_method_roots;
     bool unopt_out, opt_out, obj_out, asm_out;
-    size_t world;
     std::unique_ptr<TargetMachine> TM;
     std::optional<DataLayout> DL;
     std::string StackProtectorGuard;
@@ -2440,6 +2458,7 @@ struct aot_stream_t {
     unsigned published = 0;
     unsigned idle = 0;
     bool closing = false;       // no more shards will be added
+    bool cancelled = false;     // the image is not needed anymore
     bool owner_waiting = false; // the owner's jobserver token can be used by a worker
     unsigned max_workers;
     std::vector<uv_thread_t> workers;
@@ -2462,7 +2481,12 @@ struct aot_stream_t {
         return jl_get_method_ir(ci);
     }
 
-    void add(jl_array_t *codeinfos, jl_array_t *temporary_roots) JL_NOTSAFEPOINT;
+    void add(jl_array_t *codeinfos, jl_array_t *temporary_roots, size_t world) JL_NOTSAFEPOINT;
+    void record_uses(aot_shard_t &shard, aot_owners_t &owners);
+    void mark_live(ArrayRef<jl_code_instance_t*> roots,
+                   const DenseMap<jl_code_instance_t*, jl_code_instance_t*> &equivalent,
+                   DenseSet<jl_code_instance_t*> &live, DenseSet<aot_call_t> &live_calls,
+                   DenseSet<void*> &live_values);
     void start_module(aot_shard_t &shard);
     void emit(aot_shard_t &shard) JL_CANSAFEPOINT;
     void prepare_module(Module &M);
@@ -2478,6 +2502,7 @@ struct aot_stream_t {
     }
     void work() JL_CANSAFEPOINT;
     void join() JL_NOTSAFEPOINT;
+    void clear() JL_NOTSAFEPOINT;
 };
 } // namespace
 
@@ -2510,7 +2535,7 @@ void aot_stream_t::start_module(aot_shard_t &shard)
     out.set_shard(aot_max_shards, shard.idx);
 }
 
-// Prepare the module for optimization and give definitions local linkage.
+// Prepare the module for optimization. Only shared symbols need external linkage.
 void aot_stream_t::prepare_module(Module &M)
 {
     Function *personality = nullptr;
@@ -2523,12 +2548,14 @@ void aot_stream_t::prepare_module(Module &M)
     for (GlobalObject &G : M.global_objects()) {
         if (G.isDeclaration())
             continue;
-        G.setLinkage(GlobalValue::InternalLinkage);
-        G.setDSOLocal(true);
-        makeSafeName(G);
         if (auto F = dyn_cast<Function>(&G))
             if (personality)
                 F->setPersonalityFn(personality);
+        if (G.hasHiddenVisibility())
+            continue; // other shards know it by this name
+        G.setLinkage(GlobalValue::InternalLinkage);
+        G.setDSOLocal(true);
+        makeSafeName(G);
     }
     M.setDataLayout(*DL);
     M.setPICLevel(PICLevel::BigPIC);
@@ -2540,6 +2567,9 @@ void aot_stream_t::emit(aot_shard_t &shard)
 {
     start_module(shard);
     auto &out = *shard.out;
+    size_t last_age = jl_current_task->world_age;
+    jl_current_task->world_age = shard.world;
+    aot_owners_t owners;
     bool safepoint_on_entry = out.safepoint_on_entry;
     for (size_t i = 0, l = jl_array_nrows(shard.codeinfos); i < l; i += 2) {
         jl_code_instance_t *ci = (jl_code_instance_t*)jl_array_ptr_ref(shard.codeinfos, i);
@@ -2555,6 +2585,11 @@ void aot_stream_t::emit(aot_shard_t &shard)
             out.ci_funcs[ci] = {JL_INVOKE_CONST};
         else
             jl_emit_codeinst(out, ci, src);
+        for (Function &F : reverse(*shard.mod)) {
+            if (owners.count(&F))
+                break; // new functions are at the end
+            owners[&F] = ci;
+        }
         out.safepoint_on_entry = safepoint_on_entry;
         if (out.ci_funcs.contains(ci))
             shard.cis.push_back(ci);
@@ -2592,6 +2627,7 @@ void aot_stream_t::emit(aot_shard_t &shard)
         target.decl = nullptr;
     }
 
+    record_uses(shard, owners);
     prepare_module(*shard.mod);
 
     // These are initialized with the code they call, so they have to be defined by the glue.
@@ -2607,12 +2643,86 @@ void aot_stream_t::emit(aot_shard_t &shard)
         set_shared_symbol(cfunc.cfuncdata);
         shard.cfunc_flags.push_back(flagsval);
     }
+    jl_current_task->world_age = last_age;
+}
+
+// Find out which code refers to what
+void aot_stream_t::record_uses(aot_shard_t &shard, aot_owners_t &owners)
+{
+    auto &out = *shard.out;
+    for (auto &[ci, funcs] : out.ci_funcs) {
+        if (funcs.invoke)
+            owners[funcs.invoke] = ci;
+        if (funcs.specptr)
+            owners[funcs.specptr] = ci;
+    }
+    auto for_users = [&](Value *V, auto &&f) {
+        SmallPtrSet<Value*, 8> seen;
+        SmallVector<Value*, 8> todo{V};
+        while (!todo.empty()) {
+            for (User *U : todo.pop_back_val()->users()) {
+                if (auto I = dyn_cast<Instruction>(U)) {
+                    if (seen.insert(I->getFunction()).second)
+                        f(shard.uses[owners.lookup(I->getFunction())]);
+                }
+                else if (isa<GlobalValue>(U)) {
+                    f(shard.uses[nullptr]);
+                }
+                else if (seen.insert(U).second) {
+                    todo.push_back(U);
+                }
+            }
+        }
+    };
+    for (auto &[ci, funcs] : out.ci_funcs) {
+        aot_call_t call{ci, funcs.invoke_api};
+        auto add_call = [&](aot_uses_t &uses) { uses.calls.push_back(call); };
+        if (funcs.invoke)
+            for_users(funcs.invoke, add_call);
+        if (funcs.specptr)
+            for_users(funcs.specptr, add_call);
+    }
+    for (auto &entry : out.call_targets)
+        if (entry.second.decl)
+            for_users(entry.second.decl, [&](aot_uses_t &uses) { uses.calls.push_back(entry.first); });
+    for (auto &entry : out.global_targets)
+        for_users(entry.second, [&](aot_uses_t &uses) { uses.values.push_back(entry.first); });
+}
+
+// Find everything that `roots` need. `equivalent` has the code used in place of code that was not
+// compiled. Requires all shards to be published.
+void aot_stream_t::mark_live(ArrayRef<jl_code_instance_t*> roots,
+                             const DenseMap<jl_code_instance_t*, jl_code_instance_t*> &equivalent,
+                             DenseSet<jl_code_instance_t*> &live, DenseSet<aot_call_t> &live_calls,
+                             DenseSet<void*> &live_values)
+{
+    SmallVector<jl_code_instance_t*, 0> todo(roots.begin(), roots.end());
+    live.insert(roots.begin(), roots.end());
+    todo.push_back(nullptr);
+    while (!todo.empty()) {
+        auto it = symbols.uses.find(todo.pop_back_val());
+        if (it == symbols.uses.end())
+            continue;
+        live_values.insert(it->second.values.begin(), it->second.values.end());
+        for (aot_call_t call : it->second.calls) {
+            live_calls.insert(call);
+            for (jl_code_instance_t *ci : {call.first, equivalent.lookup(call.first)})
+                if (ci && live.insert(ci).second)
+                    todo.push_back(ci);
+        }
+    }
 }
 
 // Enter the symbols of a shard into the table
 void aot_stream_t::publish(aot_shard_t &shard)
 {
     auto &out = *shard.out;
+    for (auto &[ci, uses] : shard.uses) {
+        auto &all = symbols.uses[ci];
+        all.calls.append(uses.calls.begin(), uses.calls.end());
+        all.values.append(uses.values.begin(), uses.values.end());
+    }
+    shard.uses.clear();
     shard.first_fvar = nfvars;
     auto add_fvar = [&](Function *F) JL_NOTSAFEPOINT {
         shard.fvars.push_back(F);
@@ -2723,6 +2833,43 @@ void aot_stream_t::emit_glue(aot_shard_t &shard, jl_array_t *codeinfos, jl_nativ
     Module &M = *shard.mod;
     PointerType *T_ptr = PointerType::getUnqual(M.getContext());
 
+    // Callees that were not compiled, and the equivalent CodeInstances that were, if any
+    SmallVector<std::pair<aot_call_t, StringRef>, 0> missing;
+    for (auto &[call, sym] : symbols.calls)
+        if (!sym.defined)
+            missing.push_back({call, sym.name});
+    std::sort(missing.begin(), missing.end(), [](auto &a, auto &b) { return a.second < b.second; });
+    DenseMap<jl_code_instance_t*, jl_code_instance_t*> equivalent;
+    if (!missing.empty()) {
+        DenseMap<jl_method_instance_t*, SmallVector<jl_code_instance_t*, 1>> by_mi;
+        for (auto &[ci, api] : symbols.compiled)
+            by_mi[jl_get_ci_mi(ci)].push_back(ci);
+        for (auto &[call, name] : missing) {
+            jl_code_instance_t *ci = call.first;
+            if (symbols.compiled.count(ci))
+                continue;
+            for (jl_code_instance_t *other : by_mi.lookup(jl_get_ci_mi(ci)))
+                if (other != ci && symbols.compiled.lookup(other) != JL_INVOKE_CONST && jl_is_ci_equiv(ci, other, 0))
+                    equivalent[ci] = other;
+        }
+    }
+
+    SmallVector<jl_code_instance_t*, 0> image_cis;
+    for (size_t i = 0, l = jl_array_nrows(codeinfos); i < l; i++) {
+        jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
+        if (jl_is_code_instance(item))
+            image_cis.push_back((jl_code_instance_t*)item);
+    }
+    DenseSet<jl_code_instance_t*> live;
+    DenseSet<aot_call_t> live_calls;
+    DenseSet<void*> live_values;
+    mark_live(image_cis, equivalent, live, live_calls, live_values);
+    for (auto &[ci, api] : symbols.compiled) {
+        if (!live.count(ci)) {
+            fvar_map.erase(ci);
+        }
+    }
+
     egal_set method_roots;
     JL_GC_PUSH2(&method_roots.list, &method_roots.keyset);
     for (size_t i = 0, l = jl_array_nrows(codeinfos); i < l; i++) {
@@ -2756,7 +2903,7 @@ void aot_stream_t::emit_glue(aot_shard_t &shard, jl_array_t *codeinfos, jl_nativ
     if (!out.cfuncs.empty()) {
         jl_compiled_mi_t compiled_mi;
         for (auto &[ci, api] : symbols.compiled)
-            if (is_cfunc_target(ci))
+            if (live.count(ci) && is_cfunc_target(ci))
                 compiled_mi[jl_get_ci_mi(ci)] = ci;
         generate_cfunc_thunks(out, compiled_mi, [&](jl_code_instance_t *ci) {
             jl_llvm_functions_t funcs = {symbols.compiled.lookup(ci), nullptr, nullptr};
@@ -2773,31 +2920,15 @@ void aot_stream_t::emit_glue(aot_shard_t &shard, jl_array_t *codeinfos, jl_nativ
         });
     }
 
-    // Callees that were not compiled
-    SmallVector<std::pair<aot_call_t, StringRef>, 0> missing;
-    for (auto &[call, sym] : symbols.calls)
-        if (!sym.defined)
-            missing.push_back({call, sym.name});
-    std::sort(missing.begin(), missing.end(), [](auto &a, auto &b) { return a.second < b.second; });
-    DenseMap<jl_method_instance_t*, SmallVector<jl_code_instance_t*, 1>> by_mi;
-    if (!missing.empty())
-        for (auto &[ci, api] : symbols.compiled)
-            by_mi[jl_get_ci_mi(ci)].push_back(ci);
     SmallVector<GlobalValue*, 0> defined;
     for (auto &[call, name] : missing) {
         auto [ci, api_] = call;
         jl_invoke_api_t api = (jl_invoke_api_t)api_;
         JL_GC_PUSH1(&ci);
         auto it = symbols.compiled.find(ci);
-        if (it == symbols.compiled.end()) {
-            // Prefer an equivalent CodeInstance that we are compiling.
-            for (jl_code_instance_t *other : by_mi.lookup(jl_get_ci_mi(ci))) {
-                if (other != ci && jl_is_ci_equiv(ci, other, 0)) {
-                    it = symbols.compiled.find(other);
-                    break;
-                }
-            }
-        }
+        if (it == symbols.compiled.end()) // prefer an equivalent CodeInstance that we are compiling
+            if (jl_code_instance_t *other = equivalent.lookup(ci))
+                it = symbols.compiled.find(other);
         if (it != symbols.compiled.end() && it->second == JL_INVOKE_CONST)
             it = symbols.compiled.end();
         // If that fails, look for an equivalent CodeInstance that we can link to.
@@ -2814,7 +2945,10 @@ void aot_stream_t::emit_glue(aot_shard_t &shard, jl_array_t *codeinfos, jl_nativ
         else {
             F = get_or_emit_fptr1(name, &M);
         }
-        if (it != symbols.compiled.end() && it->second == api) {
+        if (!live_calls.count(call)) {
+            new UnreachableInst(M.getContext(), BasicBlock::Create(M.getContext(), "top", F));
+        }
+        else if (it != symbols.compiled.end() && it->second == api) {
             emit_forwarding_body(F, symbols.calls.find({it->first, api})->second.name);
         }
         else if (it == symbols.compiled.end() && external_linkage && api == JL_INVOKE_SPECSIG &&
@@ -2849,12 +2983,14 @@ void aot_stream_t::emit_glue(aot_shard_t &shard, jl_array_t *codeinfos, jl_nativ
         JL_GC_POP();
     }
 
-    prepare_module(M);
     for (GlobalValue *G : defined)
         set_shared_symbol(G);
     for (auto &cfunc : symbols.cfuncs)
         set_shared_symbol(M.getNamedGlobal(cfunc.name));
+    prepare_module(M);
     out.cfuncs.clear();
+    for (auto &entry : out.global_targets)
+        live_values.insert(entry.first);
     publish(shard);
     for (auto &F : M)
         has_code |= !F.isDeclaration();
@@ -2880,6 +3016,10 @@ void aot_stream_t::emit_glue(aot_shard_t &shard, jl_array_t *codeinfos, jl_nativ
     };
     for (auto &[val, name] : symbols.values) {
         define_slot(name);
+        if (!live_values.count(val)) {
+            data->jl_value_to_llvm.push_back(jl_nothing);
+            continue;
+        }
         jl_value_t *root = (jl_value_t*)val;
         // see aot_optimize_roots
         if (roots.count(root) && !jl_is_globally_rooted(root)) {
@@ -2945,12 +3085,11 @@ void aot_stream_t::compile(aot_shard_t &shard)
 void aot_stream_t::work()
 {
     jl_task_t *ct = jl_get_current_task();
-    ct->world_age = world;
     jl_scheduler_ignore_thread();
     int8_t gc_state = jl_gc_safe_enter(ct->ptls);
     {
         std::unique_lock<std::mutex> lock(mutex);
-        while (true) {
+        while (!cancelled) {
             if (to_emit.empty() && to_compile.empty()) {
                 if (closing && published == shards.size())
                     break;
@@ -3012,11 +3151,12 @@ void aot_stream_t::spawn_workers()
     }
 }
 
-void aot_stream_t::add(jl_array_t *codeinfos, jl_array_t *temporary_roots)
+void aot_stream_t::add(jl_array_t *codeinfos, jl_array_t *temporary_roots, size_t world)
 {
     std::lock_guard<std::mutex> lock(mutex);
     auto shard = std::make_unique<aot_shard_t>();
     shard->idx = shards.size();
+    shard->world = world;
     assert(shard->idx + 1 < aot_max_shards);
     shard->codeinfos = codeinfos;
     shard->temporary_roots = temporary_roots;
@@ -3046,10 +3186,35 @@ void aot_stream_t::join()
     jobserver.close();
 }
 
+// Drop all code that was added. Requires that nothing else is adding code.
+void aot_stream_t::clear()
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        cancelled = true;
+    }
+    join();
+    // a worker may have added to these until it stopped
+    to_emit.clear();
+    to_compile.clear();
+    shards.clear();
+    symbols.calls.clear();
+    symbols.compiled.clear();
+    symbols.value_idx.clear();
+    symbols.values.clear();
+    symbols.external_idx.clear();
+    symbols.externals.clear();
+    symbols.cfuncs.clear();
+    symbols.uses.clear();
+    sources.clear();
+    fvar_map.clear();
+    published = nfvars = 0;
+    cancelled = closing = owner_waiting = false;
+}
+
 // Start compiling code for an image in the background. Returns NULL if that is not supported for
 // the image requested by the command line options, which then needs `jl_create_native`.
-extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_aot_stream_begin_impl(int external_linkage, int reuse_method_roots)
+static std::shared_ptr<aot_stream_t> *aot_stream_begin(int external_linkage, int reuse_method_roots)
 {
     if (const char *env = getenv("JULIA_IMAGE_STREAM"))
         if (!strcmp(env, "0"))
@@ -3080,7 +3245,6 @@ void *jl_aot_stream_begin_impl(int external_linkage, int reuse_method_roots)
     S.opt_out = jl_options.outputbc;
     S.unopt_out = jl_options.outputunoptbc;
     S.asm_out = jl_options.outputasm;
-    S.world = jl_current_task->world_age;
     S.max_workers = workers;
     S.TM = create_aot_target_machine(jl_ExecutionEngine->getTargetTriple());
     S.DL.emplace(jl_create_datalayout(*S.TM));
@@ -3100,7 +3264,189 @@ void *jl_aot_stream_begin_impl(int external_linkage, int reuse_method_roots)
 extern "C" JL_DLLEXPORT_CODEGEN
 void jl_aot_stream_add_impl(void *stream, jl_array_t *codeinfos, jl_array_t *temporary_roots)
 {
-    (*(std::shared_ptr<aot_stream_t>*)stream)->add(codeinfos, temporary_roots);
+    (*(std::shared_ptr<aot_stream_t>*)stream)->add(codeinfos, temporary_roots, jl_current_task->world_age);
+}
+
+// Return the CodeInfo that was given to the stream for `ci`, or `nothing`.
+extern "C" JL_DLLEXPORT_CODEGEN
+jl_value_t *jl_aot_stream_source_impl(void *stream, jl_code_instance_t *ci)
+{
+    aot_stream_t &S = **(std::shared_ptr<aot_stream_t>*)stream;
+    std::lock_guard<std::mutex> lock(S.mutex);
+    auto src = S.sources.lookup(ci);
+    return src ? (jl_value_t*)src : jl_nothing;
+}
+
+// The code that is inferred while a package is loaded for precompilation
+namespace {
+struct aot_workload_t {
+    enum { unused, active, done };
+    std::atomic<int> state{unused};
+    std::mutex mutex; // no thread may reach a safepoint while it holds the lock
+    std::shared_ptr<aot_stream_t> *stream = nullptr;
+    DenseSet<jl_code_instance_t*> added;
+    std::vector<std::pair<jl_code_instance_t*, jl_code_info_t*>> pending;
+    size_t pending_size = 0; // number of statements in `pending`
+};
+} // namespace
+static aot_workload_t aot_workload;
+// See `Compiler.STREAM_BATCH_SIZE`
+constexpr size_t aot_workload_batch_size = 5000;
+
+// Whether everything that `src` calls is inferred, and not still a part of an unfinished cycle
+static bool aot_callees_inferred(jl_code_info_t *src) JL_NOTSAFEPOINT
+{
+    for (size_t i = 0, l = jl_array_nrows(src->code); i < l; i++) {
+        jl_value_t *stmt = jl_array_ptr_ref(src->code, i);
+        if (jl_is_expr(stmt) && ((jl_expr_t*)stmt)->head == jl_assign_sym)
+            stmt = jl_exprarg(stmt, 1);
+        if (!jl_is_expr(stmt) || (((jl_expr_t*)stmt)->head != jl_invoke_sym && ((jl_expr_t*)stmt)->head != jl_invoke_modify_sym))
+            continue;
+        jl_value_t *callee = jl_exprarg(stmt, 0);
+        if (jl_is_code_instance(callee) && !((jl_code_instance_t*)callee)->rettype)
+            return false;
+    }
+    return true;
+}
+
+// Give the pending code to the stream, except for what is not ready.
+static void aot_workload_flush(bool all) JL_CANSAFEPOINT
+{
+    jl_array_t *codeinfos = NULL, *temporary_roots = NULL;
+    JL_GC_PUSH2(&codeinfos, &temporary_roots);
+    size_t n;
+    {
+        std::lock_guard<std::mutex> lock(aot_workload.mutex);
+        n = aot_workload.pending_size >= aot_workload_batch_size || all ? aot_workload.pending.size() : 0;
+    }
+    if (n) {
+        codeinfos = jl_alloc_vec_any(0);
+        temporary_roots = jl_alloc_vec_any(0);
+        jl_as_global_root((jl_value_t*)codeinfos, 1);
+        jl_as_global_root((jl_value_t*)temporary_roots, 1);
+        std::vector<std::pair<jl_code_instance_t*, jl_code_info_t*>> batch;
+        {
+            std::lock_guard<std::mutex> lock(aot_workload.mutex);
+            decltype(batch) rest;
+            aot_workload.pending_size = 0;
+            for (auto &entry : aot_workload.pending) {
+                if (aot_callees_inferred(entry.second)) {
+                    batch.push_back(entry);
+                }
+                else {
+                    rest.push_back(entry);
+                    aot_workload.pending_size += jl_array_nrows(entry.second->code);
+                }
+            }
+            aot_workload.pending = std::move(rest);
+        }
+        for (auto &[ci, src] : batch) {
+            jl_array_ptr_1d_push(codeinfos, (jl_value_t*)ci);
+            jl_array_ptr_1d_push(codeinfos, (jl_value_t*)src);
+        }
+        if (!batch.empty()) {
+            // A concurrent writer may have taken the stream while we allocated the batch.
+            std::lock_guard<std::mutex> lock(aot_workload.mutex);
+            if (aot_workload.stream)
+                (*aot_workload.stream)->add(codeinfos, temporary_roots, jl_typeinf_world);
+        }
+    }
+    JL_GC_POP();
+}
+
+// Called for all code that is inferred (with `jitted` = 0) or compiled to be run. If it is likely to
+// become part of the package image that this process generates, start to compile it for that.
+extern "C" JL_DLLEXPORT_CODEGEN
+void jl_aot_workload_add_impl(jl_code_instance_t *ci, jl_code_info_t *src, int jitted)
+{
+    int state = aot_workload.state.load(std::memory_order_acquire);
+    if (state == aot_workload_t::done)
+        return;
+    if (state == aot_workload_t::unused) {
+        std::lock_guard<std::mutex> lock(aot_workload.mutex);
+        if (aot_workload.state.load(std::memory_order_relaxed) == aot_workload_t::unused) {
+            if (jl_generating_output() && jl_options.incremental && jl_options.outputo) {
+                const char *env = getenv("JULIA_IMAGE_STREAM");
+                if (!env || strcmp(env, "1"))
+                    aot_workload.stream = aot_stream_begin(1, !jl_options.strip_ir);
+            }
+            aot_workload.state.store(aot_workload.stream ? aot_workload_t::active : aot_workload_t::done,
+                                     std::memory_order_release);
+        }
+        if (aot_workload.state.load(std::memory_order_relaxed) != aot_workload_t::active)
+            return;
+    }
+    jl_method_instance_t *mi = jl_get_ci_mi(ci);
+    if (ci->owner != jl_nothing || !jl_is_method(mi->def.value) ||
+        (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_FROM_IMAGE))
+        return;
+    // Code that can be inlined is only compiled when something calls it
+    if (!jitted && jl_ir_inlining_cost((jl_value_t*)src) != UINT16_MAX)
+        return;
+    if (jl_has_free_typevars(mi->specTypes) || jl_is_unionall(mi->specTypes) ||
+        !jl_isa_compileable_sig((jl_tupletype_t*)mi->specTypes, mi->sparam_vals, mi->def.method))
+        return;
+    {
+        std::lock_guard<std::mutex> lock(aot_workload.mutex);
+        if (aot_workload.state.load(std::memory_order_relaxed) != aot_workload_t::active ||
+            !aot_workload.added.insert(ci).second)
+            return;
+    }
+    jl_as_global_root((jl_value_t*)ci, 1);
+    jl_as_global_root((jl_value_t*)src, 1);
+    std::lock_guard<std::mutex> lock(aot_workload.mutex);
+    if (aot_workload.state.load(std::memory_order_relaxed) != aot_workload_t::active)
+        return;
+    aot_workload.pending.push_back({ci, src});
+    aot_workload.pending_size += jl_array_nrows(src->code);
+}
+
+// Compile what was added, if it is enough to be worth it.
+extern "C" JL_DLLEXPORT_CODEGEN
+void jl_aot_workload_flush_impl(void)
+{
+    if (aot_workload.state.load(std::memory_order_acquire) == aot_workload_t::active)
+        aot_workload_flush(false);
+}
+
+// Stop accepting work and transfer ownership to the writer or the cancelling thread.
+static std::shared_ptr<aot_stream_t> *take_workload(bool flush) JL_CANSAFEPOINT
+{
+    {
+        std::lock_guard<std::mutex> lock(aot_workload.mutex);
+        if (aot_workload.state.exchange(aot_workload_t::done) != aot_workload_t::active)
+            return nullptr;
+    }
+    if (flush)
+        aot_workload_flush(true);
+    std::lock_guard<std::mutex> lock(aot_workload.mutex);
+    aot_workload.pending.clear();
+    aot_workload.added.clear();
+    return std::exchange(aot_workload.stream, nullptr);
+}
+
+extern "C" JL_DLLEXPORT_CODEGEN
+void *jl_aot_stream_begin_impl(int external_linkage, int reuse_method_roots)
+{
+    auto stream = take_workload(true);
+    if (!stream)
+        return aot_stream_begin(external_linkage, reuse_method_roots);
+    assert(external_linkage && reuse_method_roots == !jl_options.strip_ir);
+    return stream;
+}
+
+// Stop compiling the code of a package whose image is not going to be written.
+extern "C" JL_DLLEXPORT_CODEGEN
+void jl_aot_workload_cancel_impl(void)
+{
+    auto stream = take_workload(false);
+    if (stream) {
+        jl_ptls_t ptls = jl_current_task->ptls;
+        int8_t gc_state = jl_gc_safe_enter(ptls);
+        (*stream)->clear();
+        delete stream;
+        jl_gc_safe_leave(ptls, gc_state);
+    }
 }
 
 // Finish generating the code of `stream`, and free it. `codeinfos` lists all code of the image, as
@@ -3117,8 +3463,10 @@ void *jl_aot_stream_finish_impl(void *stream, jl_array_t *codeinfos, jl_array_t 
     aot_stream_t &S = *data->stream;
     jl_ptls_t ptls = jl_current_task->ptls;
 
-    // Help emitting, then wait for the others
     int8_t gc_state = jl_gc_safe_enter(ptls);
+    if (jl_array_nrows(codeinfos) == 0)
+        S.clear();
+    // Help emitting, then wait for the others
     {
         std::unique_lock<std::mutex> lock(S.mutex);
         while (S.published < S.shards.size()) {

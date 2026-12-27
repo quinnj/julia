@@ -249,6 +249,7 @@ function promotecache!(interp::AbstractInterpreter, caller::InferenceState)
             if isa(uncompressed, CodeInfo)
                 # record that the caller could use this result to generate code when required, if desired, to avoid repeating n^2 work
                 codegen[ci] = uncompressed
+                ccall(:jl_aot_workload_add, Cvoid, (Any, Any, Cint), ci, uncompressed, 0)
                 if bootstrapping_compiler
                     # This is necessary to get decent bootstrapping performance
                     # when compiling the compiler to inject everything eagerly
@@ -2216,6 +2217,7 @@ const QueueItems = Union{CodeInstance,MethodInstance,SimpleVector}
     Compiler.NativeCodeStream
 
 Generates native code for an image in the background, while other code is still being inferred.
+For a package image, that includes the code which was inferred while the package was loaded.
 See `Streaming image compilation` in `src/aotcompile.cpp`.
 """
 mutable struct NativeCodeStream
@@ -2241,7 +2243,13 @@ function native_code_stream(package_image::Bool, use_method_roots::Bool)
     return NativeCodeStream(ptr, Any[], 0, Any[])
 end
 
+# The source of `ci`, if it is part of the stream already
+function stream_source(stream::NativeCodeStream, ci::CodeInstance)
+    return ccall(:jl_aot_stream_source, Any, (Ptr{Cvoid}, Any), stream.ptr, ci)::Union{CodeInfo,Nothing}
+end
+
 function stream_code!(stream::NativeCodeStream, ci::CodeInstance, src::CodeInfo)
+    stream_source(stream, ci) === nothing || return nothing
     push!(stream.pending, ci)
     push!(stream.pending, src)
     stream.pending_size += length(src.code)
@@ -2742,6 +2750,9 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                 src = codeinfo_for_const(interp, mi, WorldRange(callee.min_world, callee.max_world), callee.edges, callee.rettype_const)
             else
                 src = get(interp.codegen, callee, nothing)
+                if src === nothing && stream !== nothing
+                    src = stream_source(stream, callee)
+                end
                 if src === nothing
                     newcallee = typeinf_ext(interp, mi, SOURCE_MODE_GET_SOURCE)
                     if newcallee isa CodeInstance

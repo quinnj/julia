@@ -354,6 +354,8 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
         // no JL_UV_UNLOCK(), since it is now torn down
     }
     if (ct)
+        jl_aot_workload_cancel();
+    if (ct)
         jl_safepoint_suspend_all_threads(ct); // Destroy other threads, so that they don't segfault
     if (ct)
         (void)jl_gc_safe_enter(ct->ptls); // park in gc-safe
